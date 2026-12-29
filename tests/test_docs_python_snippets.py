@@ -59,10 +59,6 @@ class ConfigurationPythonSnippets(unittest.TestCase):
     def setUp(self):
         self.blocks = _python_blocks(CONFIGURATION.read_text(encoding="utf-8"))
 
-    def _forget(self, vendor: str) -> None:
-        config_module._REGISTERED_VENDORS.discard(vendor)
-        adapters._VENDOR_ADAPTERS.pop(vendor, None)
-
     def test_there_is_at_least_one_python_snippet(self):
         # Vacuity guard: if the fence or marker is reworded away, the checks below
         # would silently stop running.
@@ -82,7 +78,8 @@ class ConfigurationPythonSnippets(unittest.TestCase):
             1,
             f"expected exactly one ```python block tagged {_EXEC_MARKER!r}",
         )
-        self.addCleanup(self._forget, "company-llm")
+        # Whatever the snippet registers, not only the name it registers today (#904).
+        self.addCleanup(adapters._restore_registry_state, adapters._registry_state())
 
         module = _run_block_as_module(matching[0], "docs_custom_adapter")
 
@@ -103,6 +100,14 @@ class ConfigurationPythonSnippets(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.vendor, "company-llm")
         self.assertIn("Checked:", result.output)
+
+        # The example says it spawns no process (#903), so the least-privilege
+        # audit does not warn about it as an unsandboxed CLI, and `--strict`
+        # does not fail a panel that seats it.
+        from ai_jury.privilege import audit_agent
+
+        self.assertFalse(config_module.spawns_process(spec))
+        self.assertEqual(audit_agent(spec), [])
 
     def test_the_driver_snippet_names_a_real_api(self):
         # The second snippet drives the jury from Python; guard that the functions

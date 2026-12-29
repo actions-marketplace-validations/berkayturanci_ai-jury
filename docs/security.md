@@ -1,17 +1,27 @@
 # Security model
 
-The jury only **orchestrates read-only reviews**: it sends a diff (and
-optional PR context) to each agent CLI, captures their text output, and
-synthesizes a verdict. It does not apply edits or run project build/test
-commands on your behalf. The per-agent `extra_args` defaults reflect that
-read-only posture while keeping non-interactive runs from hanging or failing.
+A review run **orchestrates read-only reviews**: it sends a diff (and
+optional PR context) to each agent, captures their text output, and
+synthesizes a verdict. The review panel itself does not apply edits or run
+project build/test commands on your behalf. The per-agent `extra_args` defaults
+reflect that read-only posture while keeping non-interactive runs from hanging or
+failing.
+
+Three opt-in features do act on the checkout, each only when you ask for it:
+`jury apply` writes suggested patches into your working tree (after printing the
+paths and asking, or with `--yes`); `jury run-agent --role implement|fix
+--allow-write` runs one agent that may edit the `--cwd` worktree; and `--hints`
+runs local linters (`ruff check`, and `npx eslint` when the checkout has a
+`package.json`) on the changed files in the current directory before round 1 —
+`npx` may download ESLint, and the checkout's own linter configuration applies.
 
 For vulnerability reporting, see [SECURITY.md](../SECURITY.md).
 
 ## Security analyses
 
 This project has been reviewed by two independent, model-driven security
-analyses, both recorded under `docs/`:
+analyses, recorded under `docs/`. Each record is dated and describes the code as
+it was on that date:
 
 ### Codex security analysis
 
@@ -19,7 +29,9 @@ A repository-wide **Codex** Security scan on 2026-06-07 (commit `a358fdc`) found
 one reportable medium-severity local-confidentiality issue — the Claude and
 Antigravity/Gemini adapters placed the full review prompt in process arguments
 (tracked as [#287](https://github.com/berkayturanci/ai-jury/issues/287); **fixed
-in v1.3.0** — prompts are now delivered on stdin). Scan note:
+in v1.3.0** — prompts are now delivered on stdin; a bring-your-own `cli` seat
+configured with `prompt_mode = "arg"`, such as the aider sample, still puts its
+prompt in argv, by that configuration's choice). Scan note:
 [Codex Security Scan — 2026-06-07](security-scan-2026-06-07.md).
 
 ### Claude security analysis
@@ -45,19 +57,73 @@ issues **#287–#316** across **v1.3.0 → v1.5.0**:
   redaction missing short/bare-token userinfo, two broken classification keyword
   stems, nested redaction), fixed via #321, #322.
 
-The current Claude analysis is the **re-audit of the released v1.6.0 code**:
-[Security re-audit — v1.6.0](security-audit-2026-06-07-v1.6.0.md). It is the
+The **re-audit of the released v1.6.0 code**
+([Security re-audit — v1.6.0](security-audit-2026-06-07-v1.6.0.md)) was the
 first round with **no Critical, High, or Medium finding**: every #287–#322 fix
-holds in source and only optional, non-attacker-reachable defense-in-depth notes
-remain.
+held in source and only optional, non-attacker-reachable defense-in-depth notes
+remained.
+
+Later rounds, each with its own scope and fixes:
+
+- 2026-06-13, post-v1.6.1: the [security audit](security-audit-2026-06-13.md)
+  and the same day's further passes — the
+  [red-team round](security-audit-2026-06-13-redteam.md) and rounds
+  [3](security-audit-2026-06-13-round3.md), [4](security-audit-2026-06-13-round4.md),
+  [5](security-audit-2026-06-13-round5.md), [6](security-audit-2026-06-13-round6.md),
+  [7](security-audit-2026-06-13-round7.md), [8](security-audit-2026-06-13-round8.md)
+  and [9](security-audit-2026-06-13-round9.md). None found a Critical or High;
+  most found Medium prompt-injection, report-integrity or CI-gate issues, each
+  fixed in its own round (the records say which).
+- 2026-06-14: [theater rendering](security-audit-2026-06-14-theater.md) (terminal
+  control characters in the deliberation scene).
+- 2026-06-15: [post-v1.9 theater/site changes](security-audit-2026-06-15.md) — no
+  Critical, High or Medium finding.
+
+The most recent recorded audit is the 2026-06-15 one. Nothing later is recorded
+here, so none of these describes code added since that date (for example the
+config-trust gate below, #831).
+
+## An auto-discovered `jury.toml` is trusted like code
+
+`jury` reads `./jury.toml` from the directory it runs in when `--config` is not
+given, and a `[[agent]]` there names the `command` it spawns — `command = "sh"`
+with `extra_args = ["-c", "…"]` is arbitrary code the moment a review runs. A
+clone from a link or a fork's pull-request branch can ship that file. So
+(`configtrust.py`, #831), before a review or `jury run-agent` runs, a config that
+was **auto-discovered** and seats **any agent with a `command`** must be trusted.
+Every CLI seat has a command, `claude` and `codex` included; hosted-API and
+`local` seats have none and never trigger it. Trust is, checked in order:
+
+1. `JURY_TRUST_PROJECT_CONFIG` set to `1`, `true`, `yes` or `on` in the
+   environment (outside the config, like the remote-endpoint opt-in);
+2. a recorded entry for this file — its real path **and** the SHA-256 of its
+   bytes, so any edit asks again — in `$XDG_CONFIG_HOME/ai-jury/trusted-configs`
+   (`~/.config/ai-jury/trusted-configs` when `XDG_CONFIG_HOME` is unset);
+3. at a terminal, a `[y/N]` question listing the agents with a command; `y` or `yes`
+   records the entry, anything else refuses.
+
+With none of them — off a terminal, which includes a piped `git diff | jury
+--diff-file -` (stdin is the diff), a CI job and a `/jury` comment workflow — the
+run is refused with exit `2` before any agent starts, and the message names the
+ways through. Not gated: `--config PATH` (you named the file), no `jury.toml`
+at all (the built-in panel), and `--mock` (no agent runs). `jury init` records
+trust for the file it writes, so the usual `jury init` → `jury` flow never asks.
+A relative-path `command` is refused whatever the trust, and
+`JURY_REQUIRE_ABSOLUTE_COMMAND=1` refuses a bare name too.
+
+The gate covers `jury.toml` only. A review policy file is discovered from the
+same directory without it — see [Trust boundary](#trust-boundary).
 
 ## Codex invocation
 
 The Codex adapter runs:
 
 ```
-codex exec <extra_args>     # with the prompt piped on stdin
+codex exec -m <model> --skip-git-repo-check --ephemeral -s read-only   # prompt piped on stdin
 ```
+
+(`-m <model>` only when the seat names a model; this is the shipped argv locked in
+`tests/golden/adapter_contracts.json`.)
 
 Two deliberate choices:
 
@@ -154,14 +220,69 @@ content; the least-privilege audit (`--strict` to fail the run) will flag it.
   warning, and a failure under `--strict`:
   - a `--tools` list or an `--mcp-config`, naming the permission bypass too if
     the argv has one;
-  - a permission setting other than `dontAsk` — `--dangerously-skip-permissions`,
-    or `--permission-mode bypassPermissions`, `auto`, `acceptEdits`, `default` or
-    `plan`. It is kept rather than overridden: with `--tools ""` in force there is
-    no tool for any mode to approve, so it grants nothing, and silently replacing
-    a setting you wrote would hide what is actually running. (A
-    `--dangerously-skip-permissions` with no `--permission-mode` still gets
-    `dontAsk` injected beside it; which of the two Claude Code honours is its own
-    precedence rule, and the audit reports the flag either way.)
+  - a permission setting other than `dontAsk`. It is kept rather than overridden:
+    with `--tools ""` in force there is no tool for any mode to approve, and
+    silently replacing a setting you wrote would hide what is actually running.
+    What each one does, and what the warning says:
+    - `--dangerously-skip-permissions`: with no `--permission-mode` named,
+      `dontAsk` is still injected beside it, but the flag wins. Measured on Claude
+      Code 2.1.236 with `Read` available: a `Read` outside the working directory
+      was denied under `dontAsk` alone, and went through with
+      `--dangerously-skip-permissions` added before or after it. Beside a named
+      `plan` or `auto` nothing is injected, and the flag overrides that mode too
+      (the seat reports `bypassPermissions`); the warning names the mode it
+      overrides. The seat runs in bypass mode and would approve any tool call
+      unasked; with `--tools ""` it has none to approve.
+    - `--permission-mode bypassPermissions`, `auto` or `acceptEdits`: a named mode
+      is kept and no `dontAsk` is injected, so the seat runs in that mode, which
+      approves tool calls (for `acceptEdits`, file edits) without asking; again,
+      with `--tools ""` there is nothing to approve.
+    - `--permission-mode manual`, `default` or `plan`: used instead of `dontAsk`;
+      with `--tools ""` it has nothing to act on. (`default` is not in the list
+      Claude Code prints, but 2.1.236 accepts it as an alias of `manual`.)
+    - any value outside that set, an empty value (`--permission-mode=`) or no
+      value: Claude Code 2.1.236 rejects it, so the seat fails before it reviews
+      anything.
+    - several `--permission-mode` flags: Claude Code applies the **last** one
+      (measured on 2.1.236: `plan` then `dontAsk` runs as `dontAsk`, and the
+      reverse runs as `plan`), and the warning names that one (#888). A rejected
+      value anywhere still stops the seat, and `--dangerously-skip-permissions`
+      still overrides whichever mode is last, in either order. With a `--tools`
+      list beside a rejected mode, the tools warning says what the tools would
+      allow once the seat can start.
+    - anything after an option terminator `--`: claude reads it as prompt text,
+      so `--permission-mode=bypassPermissions -- --permission-mode=dontAsk` runs
+      in bypass mode and is reported as such. The audit and the injected lockdown
+      read only what comes before `--` (a `--` that is another option's value,
+      as in `--model --`, is not a terminator), and the lockdown is injected in
+      front of it. The same holds for codex's `-s`: one after `--` is not a
+      sandbox, and `-s read-only` is injected before it. Combined short options
+      are read as Claude Code reads them: `-pn` is `-p -n`, and `-n` takes the
+      next token, even `--`, as its value.
+    - any token jury cannot place: the readers above model Claude Code's
+      parser, and each review round found a corner they missed. So a token that
+      could change the permission mode or tools — any `--permission-mode…`,
+      either skip-permissions flag, `bypassPermissions`, `acceptEdits`, a
+      settings `defaultMode`, `--tools`, `--mcp-config` — that they do not read
+      as a flag (after `--`, as another option's value, or in a spelling they
+      do not model) draws its own warning, and `--strict` fails the run. Prompt
+      text in `extra_args` that only mentions one is warned about too. codex
+      gets the same rule for `danger-full-access`, `workspace-write`,
+      `--full-auto`, `--yolo` and `--dangerously-bypass-approvals-and-sandbox`,
+      including inside a `-c` override. The lockdown itself stays at the front
+      of the argv, the one place Claude Code is sure to read as options:
+      moving `dontAsk` to the end would not beat `--dangerously-skip-permissions`,
+      which overrides any mode in either order, and would silently replace a
+      mode you named.
+
+  No least-privilege warning prints an `extra_args` value. A token jury cannot
+  place is named by its position and the word that flagged it ("item 2 of
+  `extra_args` (it mentions `bypassPermissions`)"), since a `--settings` JSON
+  can carry an API key. Other warnings repeat a value only if it is one of the
+  CLIs' own words (a permission mode, a codex sandbox value, `true`/`false`, one
+  of Claude Code's built-in tool names from a fixed list); anything else — an
+  `mcp__…` tool, any other word — is shown as `<value>` or `<tool>`. Every
+  warning also passes through the same secret redaction as the prompt.
   - configuration beyond the prompt: `--settings`, `--setting-sources`,
     `--plugin-dir`, `--plugin-url`, `--add-dir`, `--agents`, `--agent`.
     **`--safe-mode` wins over all of these**: measured on Claude Code 2.1.236, a
@@ -206,9 +327,35 @@ content; the least-privilege audit (`--strict` to fail the run) will flag it.
   instead, but on the same CLI a real review prompt then tried a command, was
   denied, and returned no review at all, twice out of two runs, so the shipped
   seat keeps the flag. Treat an `agy` seat as able to do what your user can do,
-  and seat it only for diffs you trust. A config that omits `--sandbox` has it
-  injected at spawn time, and the audit warns about the seat whatever its flags.
-- **`anthropic-api` / `openai-api` / `google-api`** (hosted-API reviewers) are out of
+  and seat it only for diffs you trust. A config without agy's boolean
+  `--sandbox` has it injected at spawn time, and the audit warns about the seat
+  whatever its flags. Codex's `-s read-only` does not count as that flag: `agy
+  --help` (1.2.12) lists `--sandbox` with no value and no `-s` at all, so such a
+  seat used to be spawned with no sandbox (#902). It now gets `--sandbox` beside
+  it, and the audit names `-s …` or a value after `--sandbox` as not agy's
+  sandbox. A `--sandbox` that is another option's value (`--model --sandbox`:
+  agy parses flags by Go's rules, so `--model` takes the next token whatever it
+  is) or that follows a positional does not count either, and the audit says
+  which it is: `["--log-file", "--sandbox"]` is reported as `--sandbox` being the
+  value of `--log-file`, not a flag (#910). Go reads one dash as two, so a
+  configured `-sandbox` is the sandbox and gets no second `--sandbox` in front of
+  it (#910). agy reads `--sandbox=<value>` as true or false and its last
+  `--sandbox` wins, so every `--sandbox=<value>` is **removed** before
+  `--sandbox` is added: `--sandbox=false` would otherwise switch the added flag
+  off. The audit reports a false or unreadable value as removed; `--sandbox=true`
+  only repeats the flag.
+- **An unknown vendor** (one jury does not know, with no `adapter`) gets the same
+  sandbox handling as agy (#910). Without a `command` it is not spawned at all:
+  the config is refused at validation (`agent '…' is missing a non-empty
+  'command'`, exit `2`). With one it is spawned by the generic CLI adapter, and still
+  gets agy's `--sandbox` added and every `--sandbox=<value>` removed: `vendor =
+  "acme"`, `command = "mycli"`, `extra_args = ["--sandbox=false"]` spawns `mycli
+  --sandbox`, whatever `--sandbox=false` meant to `mycli`. A seat with `-s
+  read-only` gets `--sandbox` added too, which the operator's own binary may
+  reject. The audit names each value it removed, and warns about an unknown
+  vendor's seat either way. To pass such a seat's argv through as written, set
+  `adapter = "cli"`.
+- **`anthropic-api` / `openai-api` / `google-api` / `xai-api`** (hosted-API reviewers) are out of
   scope for the sandbox audit entirely, and there is no `--strict` finding to fix here:
   unlike every CLI-backed adapter, a hosted-API call makes a single HTTP request with
   no filesystem, shell, or tool access at all — there is no sandbox to widen or narrow.
@@ -217,10 +364,34 @@ content; the least-privilege audit (`--strict` to fail the run) will flag it.
 
 A seat with `vendor = "cli"` or `"xai"`, or `adapter = "cli"` (Cursor's
 `cursor-agent`, Aider, …), runs **with whatever permissions its own flags give
-it**. This tool knows no sandbox flag for an arbitrary binary, so it adds none and
-removes none; the least-privilege audit warns that the seat is not under a
-sandbox it recognizes, and `--strict` fails the run on it. Such a seat also runs
-in the directory `jury` was started from, not in an empty one — see below.
+it**. This tool passes that argv through as written: it adds no sandbox flag and
+removes none, and cannot check one (a CLI may have its own, such as
+`cursor-agent --sandbox enabled`, but only its flags ask for it). The
+least-privilege audit warns that the seat is not under a sandbox jury can verify,
+and `--strict` fails the run on it. Codex's `-s`/`--sandbox read-only` is not
+taken as a sandbox on such a seat: it is codex's flag, and the audit used to
+accept it from any vendor, so an `aider` or `cursor-agent` seat that wrote it
+passed `--strict` (#901). For `aider` and `cursor-agent` the warning also names
+the checkout config they obey — on every seat that spawns them, sandbox flag or
+not, whichever adapter spawns them, and whatever their file extension
+(`cursor-agent.cmd`, `aider.exe`). Which seats spawn a process is asked of the
+adapter `jury` actually builds for the seat: an `endpoint` on a CLI seat used to
+make the audit skip it while the CLI still ran, and is now a config error. Such a seat also runs in the directory `jury` was started from, not in an
+empty one — see below.
+
+Every sample of one in these docs, the site, `examples/jury.toml` and the config
+`jury init` writes is labelled **unsandboxed — runs with your permissions**, and
+asks the CLI for its own read-only mode instead: `cursor-agent --mode ask
+--sandbox enabled` (never `--force`/`--yolo`, and not `--print` alone, which can
+write files), and aider's ask mode as a dry run with no commits (never
+`--yes-always`). That is the CLI's promise, not jury's, and it covers only what
+the CLI does with its prompt. Both CLIs also obey configuration in the checkout
+they run in: aider reads `.aider.conf.yml` and `.env` there, which can set
+`test`/`lint` commands or a `load` file that aider runs before it reads its
+message, whatever the argv says; and a trusted Cursor workspace runs the
+checkout's `.cursor/hooks.json`. The audit names both. **Seat these CLIs only
+on checkouts you trust.** The flags, sources and measurements are in
+[configuration.md](configuration.md#cursor-cli--arbitrary-cli-agent-vendor--cli).
 
 ### Where a reviewer runs
 
@@ -249,14 +420,17 @@ whose CLI may need its directory (`cursor-agent` asks for workspace trust,
 Aider for a repository), and `jury run-agent`'s write roles (`implement`/`fix`
 with `--allow-write`), which run where `--cwd` says — an implementer has to edit
 that worktree, and it keeps its CLAUDE.md and hooks. A read-only role reads only
-its prompt file, so it never needed the repository; `--cwd` passed to one now
-prints a note instead of taking effect.
+its prompt file, so it never needed the repository; on a `claude`, `codex` or
+`agy` seat, `--cwd` passed to one prints a note instead of taking effect. On a
+`cli`/`xai` seat or a custom registered adapter the same note is printed, but the
+role still runs in `--cwd`, since those seats are never moved.
 
 ### Hosted-API reviewers (no CLI, no sandbox needed)
 
-`anthropic-api` / `openai-api` / `google-api` (issue #430/#432) trade the native-CLI
-tooling for a zero-install reviewer keyed by `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` /
-`GEMINI_API_KEY` — no `command`, no interactive login, no subprocess. Things worth
+`anthropic-api` / `openai-api` / `google-api` / `xai-api` (issues #430/#432/#701)
+trade the native-CLI tooling for a zero-install reviewer keyed by
+`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` / `XAI_API_KEY` — no
+`command`, no interactive login, no subprocess. Things worth
 knowing:
 
 - The API key is read from the environment only, never from `jury.toml` — so a
@@ -292,9 +466,17 @@ make the reviewers approve a bad change or suppress findings. This is a classic
 | Source | Trust |
 | --- | --- |
 | Prompt templates (`prompts.py`), orchestration code | trusted |
+| Repository review policy (`.jury/policy.toml` / `jury-policy.toml`) | trusted **only if the checkout is** — see below |
 | PR diff | **untrusted** |
 | PR title / body / context (`--pr`) | **untrusted** |
 | Other reviewers' output (may quote untrusted text) | **untrusted (transitively)** |
+
+The review policy is injected *outside* the untrusted fences, as maintainer
+guidance. Without `--policy`, it is discovered from the directory `jury` runs in,
+so on a checkout of the pull request's own branch it is whatever that branch
+contains — written by the PR author, with the same power over the prompt as the
+diff and none of the fencing. Run on a pull-request checkout, pass `--policy`
+naming a file from your base branch, or run from a checkout of the base branch.
 
 ### Mitigations applied (defense in depth, cheapest first)
 
@@ -313,7 +495,7 @@ make the reviewers approve a bad change or suppress findings. This is a classic
    never from a free-text "APPROVE". An injected "APPROVE with no findings"
    cannot create or remove a structured finding, so it cannot flip the gate.
    This is validated by a regression test
-   (`tests/test_orchestrator.py::PromptInjectionHardeningTest`).
+   (`tests/test_injection_regression.py::InjectionRegressionTest.test_injection_does_not_flip_gate`).
 
 3. **Heuristic surfacing (not obeying).** Before any agent runs,
    `injection.scan_inputs` scans the diff and context for suspicious patterns:
@@ -359,7 +541,11 @@ make the reviewers approve a bad change or suppress findings. This is a classic
    spawned with the full no-tool lockdown, and used to be reported as write-capable.
 
    The audit is **advisory by default** (warnings surfaced in `run_jury`);
-   `--strict` promotes these warnings to a hard failure. The default panel
+   `--strict` promotes these warnings to a hard failure. `jury run-agent` runs
+   the same audit on its seat for the read-only roles (`review`, `gate`,
+   `chair`), after validating the config as a review does, and `jury run-agent
+   --strict` refuses a seat it warns about with exit `2` (#903); a write role run
+   with `--allow-write` is not audited, since it asked for write access. The default panel
    (`claude`, `codex`) raises **no** warnings. The audit fires for any enabled
    `agy` seat, and for what enforcement cannot fix — a sandbox you
    widened on purpose (codex `-s danger-full-access`, `-s workspace-write`), a

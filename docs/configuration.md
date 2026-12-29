@@ -5,8 +5,23 @@ defaults apply if the file is absent. Don't hand-write it the first time — run
 **`jury init`** to scaffold a valid config from your installed agents (and
 discovered local models).
 
+**An auto-discovered `./jury.toml` that runs commands must be trusted first**
+(#831). When the file was picked up from the working directory — not named with
+`--config` — and any enabled or disabled `[[agent]]` in it has a `command` (every
+CLI seat does: `claude`, `codex`, a bring-your-own CLI), a review or `jury
+run-agent` runs its commands only once the file is trusted. Trust is one of:
+`--config jury.toml`, the environment variable `JURY_TRUST_PROJECT_CONFIG` set to
+`1`, `true`, `yes` or `on`, or a `y` answered at the terminal prompt, which is
+recorded in `$XDG_CONFIG_HOME/ai-jury/trusted-configs` (default
+`~/.config/ai-jury/`) against the file's real path **and** a hash of its bytes,
+so an edited file asks again. `jury init` records trust for the file it writes.
+Off a terminal there is no prompt, so a piped `git diff | jury --diff-file -`, a
+CI job or the `/jury` comment workflow is refused with exit `2` and a message
+naming these three ways in. `--mock` runs no command and is not gated, and
+`--config-validate` reads the file without running anything.
+
 > **Every field — type, default, allowed values** — for `[jury]`, `[jury.ci]`,
-> `[jury.context]`, `[jury.diff]` and `[[agent]]`, plus all CLI flags, lives in the
+> `[jury.context]`, `[jury.diff]`, `[jury.output]` and `[[agent]]`, plus all CLI flags, lives in the
 > single [**parameter reference**](parameters.md). This page explains the
 > *behaviour* behind those keys: validation, execution budgets, adaptive rounds,
 > large-diff handling, and the result cache.
@@ -19,20 +34,46 @@ Check a config without running a review:
 jury --config-validate --config jury.toml
 ```
 
-Exit codes: `0` valid (warnings printed if any), `2` invalid. During a normal run
+Exit codes: `0` valid (warnings printed if any), `2` invalid — or unreadable: a
+`--config` that names a directory, or a file without read permission, prints
+`error: cannot read config <path>: <reason>`. During a normal run
 the config is validated too; pass `--strict-config` to turn warnings into hard
 errors (exit `2`).
 
-- **Hard errors** (always fail): `rounds < 1`, non-positive `timeout` (jury or
+The lists below name the common cases; they are not exhaustive, and the message
+always names the key and the rule it breaks.
+
+- **Hard errors** (always fail) include: `rounds < 1`, non-positive `timeout` (jury or
   per-agent), duplicate agent names, missing/empty agent `name` or `command`, no
   `[[agent]]` entries at all, `decision` other than `"chair"` / `"vote"`,
   an `adapter` this build does not have, an agent `headers` that is not a table
-  (or whose key is not a string), malformed tables.
-- **Warnings** (fail only under `--strict-config`): unknown vendor, `chair` not
+  (or whose key is not a string), an `endpoint` on a seat whose adapter runs a
+  CLI (`anthropic`, `openai`, `google`, `cli`, `xai` — they spawn `command` and
+  never read `endpoint`; before #901's review it silently skipped the `command`
+  checks and the least-privilege audit), a `[jury.output] attribution` that is not
+  a bool, malformed tables.
+  - Also hard: a bound broken on `retries` (`>= 0`), `total_timeout`,
+    `phase_timeout`, `max_rounds` or `[jury.diff] max_bytes` / `chunk_max_bytes`
+    (`>= 1` when set); `theater` that is not a bool; `theater_style` other than
+    `"flat"` / `"pixel"`; an unknown `routing`, `pre_existing`, `[[agent]] effort` or
+    `[[agent]] tier`; a `temperature` that is not a number from `0` to `2`; a
+    `[jury.ci] fail_on` entry that is not a [severity](parameters.md#severities);
+    a `command` that is a relative path (`./bin/x` — use a bare name or an
+    absolute path), or any non-absolute `command` while
+    `JURY_REQUIRE_ABSOLUTE_COMMAND` is set; and an `endpoint` that is not a
+    string, not a valid URL, not `http`/`https`, or on a non-loopback host
+    without `JURY_ALLOW_REMOTE_ENDPOINT` in the environment.
+- **Warnings** (fail only under `--strict-config`) include: unknown vendor, `chair` not
   matching an enabled agent, unknown top-level/section/agent keys, a non-string
   `headers` value (it is coerced to a string and sent).
+  - Also warnings: a `local`, hosted-API or other HTTP seat with no `model`; an `api_key_env` that
+    is not a valid environment-variable name (the vendor default is used); a
+    `temperature` on a seat whose adapter is not `local` (ignored); and, once
+    `JURY_ALLOW_REMOTE_ENDPOINT` allows it, a non-loopback `endpoint` (plus one
+    more for plaintext `http`) — so `--strict-config` still refuses a remote
+    endpoint.
   - Unknown keys are reported at *every* level, including inside the nested
-    `[jury.ci]`, `[jury.context]` and `[jury.diff]` tables, with the dotted path
+    `[jury.ci]`, `[jury.context]`, `[jury.diff]` and `[jury.output]` tables, with the dotted path
     that locates them: `unknown key 'jury.ci.min_vendor'`. A key nobody reads is
     a setting that is silently not applied, so `--strict-config` refuses it.
 
@@ -61,6 +102,15 @@ looked diverse and was not. The seat's own `vendor` string is still what the
 report, the ballots and `--metadata-json` carry — provenance is never rewritten,
 only the *gate* collapses.
 
+**An unknown vendor's argv is not passed through as written.** Such a seat runs
+the generic CLI adapter, but the read-only enforcement treats a vendor it does
+not know as agy (#910): it removes every `--sandbox=<value>` from `extra_args` and
+adds a bare `--sandbox` when the argv has none, whatever those flags mean to your
+CLI, and the least-privilege audit warns that it did. `vendor = "acme"`,
+`command = "mycli"`, `extra_args = ["--sandbox=false", "-x"]` runs
+`mycli --sandbox -x`. Name the protocol — `adapter = "cli"` — to have the argv
+passed through untouched.
+
 `register_adapter("my-vendor", MyAdapter)` teaches the vocabulary as well as the
 adapter table, so a genuinely custom vendor keeps its own identity at the gate
 and stops warning.
@@ -88,13 +138,23 @@ CLI that fronts several vendors' models — Cursor's `cursor-agent`, a corporate
 gateway, a local proxy, an `aider`-style front:
 
 ```toml
+# unsandboxed — runs with your permissions
 [[agent]]
 name = "gpt"
 vendor = "openai"        # identity: what the cross-vendor gate counts
 adapter = "cli"          # protocol: pass extra_args through untouched
 command = "cursor-agent"
-extra_args = ["-p", "--model", "gpt-5.3-codex-high", "--force", "--output-format", "text"]
+extra_args = ["-p", "--trust", "--mode", "ask", "--sandbox", "enabled", "--model", "gpt-5.3-codex-high", "--output-format", "text"]
 ```
+
+A `cli`-adapter seat is unsandboxed — runs with your permissions: jury passes
+the argv through as written and adds or checks no sandbox of its own, so what
+confines the seat is what `cursor-agent`'s own flags ask for. The sample asks for
+Cursor's read-only ask mode (`--mode ask`) and its own sandbox (`--sandbox
+enabled`), and leaves out `--force`/`--yolo`, which approve every command. It
+still runs in the checkout jury was started from, whose `.cursor/` project
+config a trusted workspace loads — see
+[Cursor CLI / Arbitrary CLI Agent](#cursor-cli--arbitrary-cli-agent-vendor--cli).
 
 Without `adapter`, `vendor = "openai"` also selected the Codex adapter, which
 runs `<command> exec …` — and `cursor-agent exec` is not a command, so the seat
@@ -112,7 +172,9 @@ either key.
 
 Everything about *how a seat is invoked* follows the adapter: the argv, the
 read-only sandbox flag the tool guarantees (`--sandbox` is never spliced into a
-CLI that has no such flag), whether a `command` is required at all, how `effort`
+CLI that has no such flag — except on a seat with an unknown vendor and no
+`adapter`, which gets agy's handling, [above](#the-vendor-vocabulary)), whether a
+`command` is required at all, how `effort`
 is expressed, and the transport `--doctor` reports. Everything about *who the
 seat is* follows the vendor: `min_vendors`, `panel.vendors`, the report's vendor
 column, the ballots and `--format keel-reviews`.
@@ -135,13 +197,15 @@ That error is raised **everywhere the name is read**, not only by
 run does, so it reports the config error as its verdict — `ready to run: no`,
 naming the seat and the adapter, describing no seat — instead of a bench the run
 will refuse. And the adapter lookup itself refuses a name it does not have rather
-than falling through to the generic CLI adapter, which covers the readers that
-deliberately do *not* validate the whole file: `jury run-agent`, which drives one
-named seat, exits `2` with the same message. Falling through was the last place
+than falling through to the generic CLI adapter, which covers a caller that builds
+a seat without validating the file (Python calling `make_adapter` directly).
+`jury run-agent` validates the file as a review does (#903) and exits `2` with the
+same message. Falling through was the last place
 the silent guess survived: `--doctor` used to print three `[available]` rows and
 `cross-vendor ready: yes` for the very file `jury` rejected before its first
 round. (An unknown *vendor* still falls through, because that seat named no
-protocol — inheriting the generic one is its documented behaviour.)
+protocol — inheriting the generic one is its documented behaviour, with agy's
+`--sandbox` handling applied to its argv, as [above](#the-vendor-vocabulary).)
 
 `--doctor` prints both fields on every seat row, so a Codex seat and a
 GPT-through-Cursor seat are distinguishable at a glance:
@@ -160,7 +224,7 @@ different facts, and every place that shows one says which it is:
 | --- | --- | --- |
 | `--doctor` `panel.vendors_configured` / `vendors_available` | **Identity** | These are the gate's arithmetic. They equal what a run counts for the same config, so doctor cannot call a bench cross-vendor ready that the run then refuses — which is also why the doctor validates the config the way a run does: on a file the run rejects outright, it reports that error and counts nothing. |
 | `--doctor` agent rows (`vendor`, and the text report's `vendor=…`) | **Configured vendor** (normalised spelling), with `vendor_identity` beside it | Provenance, plus the one number that matters next to it. The text report renders `vendor=xa1 -> counts as cli` only when the two differ. |
-| `--doctor` agent rows (`adapter`, and the text report's `adapter=…`) | **Protocol** | Neither of the other two: it is how the seat's command line is built. `vendor=openai, adapter=cli` is a GPT model reached through someone else's CLI. |
+| `--doctor` agent rows (`adapter`, and the text report's `adapter=…`) | **Protocol** | Neither of the other two: it is how the seat's command line is built. `vendor=openai, adapter=cli` is a GPT model reached through someone else's CLI. One exception: a seat whose vendor this build does not know and that names no `adapter` shows that vendor string here (`adapter=acme`), while it runs on the generic CLI adapter with agy's `--sandbox` handling ([above](#the-vendor-vocabulary)). |
 | `--metadata-json` `panel.vendors` | **Identity** | It is the number `min_vendors` is compared against. |
 | `--metadata-json` `agents[].vendor`, the markdown report's `vendor` column, the ballots, `--format keel-reviews` | **Configured vendor** (normalised spelling) | These attribute output to the seat that produced it. Collapsing the gate is not a licence to rewrite provenance — and normalising the spelling does not rewrite it either: the vendor named is the vendor you configured. |
 
@@ -172,7 +236,7 @@ budget, and the time remaining in the total budget — whichever is smallest. Wh
 the total budget is exhausted, the remaining phases (debate/verify/synthesis) are
 skipped and the report states this; the run still returns what completed
 (partial-result policy). `retries` is opt-in and bounded: only failures classed as
-transient (timeout / rate-limit / spawn) are retried, and a retry never overruns
+transient (timeout / rate-limit / spawn / connection error) are retried, and a retry never overruns
 the total budget. `Ctrl-C` cancels cleanly (exit code `130`) instead of dumping a
 traceback. CLI overrides: `--total-timeout`, `--phase-timeout`, `--retries`.
 
@@ -238,8 +302,8 @@ command = "codex"             # frontier too: benched on a routine diff
 
 [[agent]]
 name = "flash"
-vendor = "google"
-command = "agy"
+vendor = "google-api"         # hosted Gemini API, keyed by GEMINI_API_KEY
+model = "gemini-3.8-flash"
 tier = "economical"           # sits on routine diffs in place of the benched seats
 ```
 
@@ -345,7 +409,7 @@ lives in exactly one place (`adapters.effort_args`):
 | `google-api` | `generationConfig.thinkingConfig.thinkingBudget` | `1024` | `8192` | `32768` |
 | `anthropic` (`claude` CLI) | — no headless control | ignored | ignored | ignored |
 | `openai` (`codex` CLI) | — no headless control | ignored | ignored | ignored |
-| `local`, `cli`, custom | — not sent | ignored | ignored | ignored |
+| `local`, `cli`, `xai` (Grok through a CLI), custom | — not sent | ignored | ignored | ignored |
 
 † **`high` is clamped.** Thinking tokens come out of the same allowance as the
 response, so `max_tokens` is lifted above the budget — but per-model `max_tokens`
@@ -438,7 +502,7 @@ The document is `schema_version: "ai-jury.doctor.v1"`:
 ```json
 {
   "schema_version": "ai-jury.doctor.v1",
-  "tool_version": "1.20.0",
+  "tool_version": "1.28.0",
   "python": "3.12.14",
   "config_path": "/path/to/jury.toml",
   "ready": true,
@@ -482,28 +546,28 @@ The document is `schema_version: "ai-jury.doctor.v1"`:
 | `panel` | Cross-vendor readiness (see below). |
 | `vendor` | The vendor as configured, in its normalised spelling — stripped and lowercased once when the seat is built, so ` XAI-API ` reads back as `xai-api`. Provenance, as distinct from `vendor_identity`. |
 | `vendor_identity` | The vendor this seat counts as at the cross-vendor gate: its own name when recognised, `cli` when it fell back to the generic adapter. This is what `panel` counts. |
-| `adapter` | The protocol that builds this seat's command line — its `[[agent]] adapter`, or its vendor's own adapter when the key is unset. Neither provenance nor identity: `vendor: "openai", adapter: "cli"` is a GPT model reached through a CLI this tool does not otherwise know. |
+| `adapter` | The protocol that builds this seat's command line — its `[[agent]] adapter`, or its vendor's own adapter when the key is unset. Neither provenance nor identity: `vendor: "openai", adapter: "cli"` is a GPT model reached through a CLI this tool does not otherwise know. For a seat whose vendor this build does not know and that names no `adapter`, this is that vendor string (`"acme"`), although the seat runs on the generic CLI adapter with agy's `--sandbox` handling (see [the vendor vocabulary](#the-vendor-vocabulary)). |
 | `transport` | `cli` (a command on PATH), `api` (a hosted vendor API), or `local` (an OpenAI-compatible server you run). |
 | `command` / `endpoint` | Exactly one, named for the transport: a `cli` agent carries `command`, everything else carries the `endpoint` its adapter would actually call. |
 | `reason` | Why an agent is unusable, or `null` when it is available. |
 | `capabilities` | Labels from the version probe: `headless`, `model-selection`. |
 | `models` | Model ids discovered for that agent (`agy models`, or a local server's `/v1/models`), or `null` when nothing could be listed. Discovered **only** for `--json`: it costs a probe per agent, and the text report does not show it. |
 | `effort_supported` / `effort` | Whether the vendor has an effort control, and the level configured for this agent. |
-| `tier` | The seat's cost tier from `[[agent]] tier`: `frontier` (the default) or `economical`. What tiered routing reads once part 2 of #714 lands; reported here already so a bench can be checked before it is routed. |
+| `tier` | The seat's cost tier from `[[agent]] tier`: `frontier` (the default) or `economical`. What [tiered routing](#tiered-routing-routing--tiered--static-hints-hints--true) reads to decide which seats sit on a routine diff and which anchor it, so a bench can be checked before it is routed. |
 | `warnings` | The same config warnings the human report lists. On a config with a **hard** error — an `adapter` this build does not have, no `[[agent]]` at all — this carries that error, `agents` is empty and `ready` is `false`: the doctor validates what a run validates, so it never describes a bench the run refuses. |
 
 ### `panel`: readiness, not contribution
 
 | Field | Meaning |
 | --- | --- |
-| `vendors_configured` | Distinct vendor **identities** among the **enabled** agents — the same count `min_vendors` is compared against, so this number and a run's agree. Slots are not vendors: three agents on one vendor count as 1, and two seats on the generic `cli` fallback count as 1. |
+| `vendors_configured` | Distinct vendor **identities** among the **enabled** agents — the same count `min_vendors` is compared against, so this number and a run's agree. Slots are not vendors: three agents on one vendor count as 1, and two seats on the generic `cli` fallback count as 1. With no config file, no reachable agent and a local server that lists a model, a run reviews with that model alone (the zero-config fallback), so every count here is that one-seat panel's, and the text report names the model on a `panel of a run:` line. |
 | `vendors_available` | How many of those identities are reachable right now. |
-| `min_vendors` | The effective `[jury.ci] min_vendors` threshold (`0` when opted out). |
+| `min_vendors` | The effective threshold, resolved as a run resolves it: `--min-vendors N` / `--no-min-vendors` given with `--doctor`, else `[jury.ci] min_vendors` (`0` when opted out). |
 | `contributing_vendors` | **Always `null` here.** Doctor runs no review, so it cannot know how many vendors would actually contribute. The real number is `panel.vendors` in a run's `--metadata-json`. |
 | `panelists_available` | Enabled agents reachable right now — each of them a ballot in the bundle, the chairing agent included (it reviews too). |
 | `reviews_supplied_max` | **Reviews** a downstream consumer would receive: at most one per reachable agent, so the same number as `panelists_available`. The chair's synthesis record is carried beside them and is **not** added — a gate like `keel review --from-jury` splits the `reviewers` array on `role`, counts only the ballots, and then refuses any whose scope names nothing. A strict **upper bound**, which is why the text report prints it as `at most N`: an agent that runs and returns nothing, or answers without naming a file, line or symbol, casts a ballot that is recorded and not counted. |
 | `min_reviews` | The effective `[jury.ci] min_reviews` threshold (`0` when off). |
-| `multi_vendor_ready` | `false` exactly when a run on this machine would fail the gate — the guard is on, this config names at least `min_vendors` distinct vendors, and fewer than that are reachable. `true` when the guard is off, when the config never claimed that many vendors, or when enough are reachable. (Also `false` when no config could be loaded: there is nothing to be ready for.) |
+| `multi_vendor_ready` | `false` exactly when a run on this machine would fail the gate — the guard is on, this config names at least `min_vendors` distinct vendors (or `--min-vendors N` names the threshold, which a run enforces unscoped), and fewer than that are reachable. `true` when the guard is off, when the config never claimed that many vendors, or when enough are reachable. It is the run's own predicate, with reachable vendors in place of contributing ones. (Also `false` when no config could be loaded: there is nothing to be ready for.) |
 
 `contributing_vendors` is in the export precisely *because* it is null: a
 consumer must be able to see that availability was checked and contribution was
@@ -512,8 +576,11 @@ and still return nothing — that is [#635], and it is why a green doctor is not
 evidence of a cross-vendor panel. Only a run proves that.
 
 When two or more vendors are enabled and fewer than `min_vendors` are reachable,
-the same fact also appears in `warnings` (and in the human report's
-**Cross-vendor readiness** block), because the run that follows will exit 3.
+or `--min-vendors N` asks for more vendors than are reachable, the same fact also
+appears in `warnings` (and in the human report's **Cross-vendor readiness**
+block), because the run that follows will exit 3. The zero-config fallback's
+one-seat panel is not warned about under the default threshold, because its run
+exits 0.
 
 [#635]: https://github.com/berkayturanci/ai-jury/issues/635
 
@@ -553,6 +620,14 @@ vocabulary and exits **2** with the same message.
 | --- | --- | --- |
 | `min_vendors` | `2` | Exit **3** unless at least this many *distinct vendors contributed a review*. `0` disables. |
 | `min_reviews` | `0` | Refuse the run unless it can supply this many *reviews* to a downstream consumer — a panel ballot that named what it read and voted. `0` disables. |
+
+### Pre-existing findings (`pre_existing = "report" | "ignore"`)
+
+By default (`[jury] pre_existing = "report"`), any finding whose severity meets `fail_on` can fail the CI gate, regardless of whether it was introduced by the diff or was pre-existing in the base code.
+
+Setting `pre_existing = "ignore"` in `[jury]` treats findings and consensus groups with `origin = "pre_existing"` as non-blocking in `ai_jury.ci.evaluate_ci`: they are still listed in the report and JSON output for visibility, and the gate line notes how many otherwise-blocking pre-existing findings were ignored (`; N pre-existing finding(s) ignored`), without causing `jury --ci` to fail the build on them. A finding whose origin is `"introduced"` or `"unclear"` remains blocking if its severity meets `fail_on`.
+
+**Trust note:** `origin` is a reviewer-reported (trust-the-model) label and is not re-verified by the verification round. Although a multi-reviewer group resolves to `"pre_existing"` only when every member says `"pre_existing"`, a single-reviewer group's `origin` is that one seat's label. Keep `pre_existing = "report"` (the default) when the CI gate must remain fail-closed against prompt-injected or hallucinated `origin` labels. Because `pre_existing` is evaluated after cache lookup, it is not part of `config_hash` or the cache key.
 
 ### The panel-size guard (`min_reviews`)
 
@@ -602,16 +677,23 @@ findings, and it is re-evaluated on every run, cache hits included.
 
 It **fails closed**, and it is scoped on the vendors your config **names**:
 
-- from this release, a config naming two or more distinct vendors exits **3**
+- a config naming two or more distinct vendors exits **3**
   unless at least that many actually contributed a review — **including when a
-  configured CLI is not installed on this machine.** The shipped three-vendor
-  `jury.toml` on a machine with one installed CLI fails, by design: a
-  configuration that promises three vendors and delivers one is the collapse
+  configured CLI is not installed on this machine.** The shipped `jury.toml`
+  enables two vendors (`claude` and `codex`; its `agy` seat is there with
+  `enabled = false`, because agy is opt-in), and on a machine with only one of
+  those CLIs installed it fails, by design: a
+  configuration that promises two vendors and delivers one is the collapse
   this guard exists to catch, and a missing CLI is not an exemption. Install it,
   drop the agent from the config, or opt out explicitly;
 - it applies only when the config claimed that consensus: with fewer distinct
   vendors enabled than the threshold — a deliberate single-agent setup — it
   never fires;
+- with no config at all, the built-in seats are not that claim either. When none
+  of their CLIs is installed and a local model server lists a model, the
+  zero-config fallback seats that model, and the panel is that one seat: a
+  single-vendor run the default never fails. The built-in seats are still listed
+  in the report as never run;
 - an agent that abstained (replied with no findings block) or came back
   `ok=False` — including the typed `no_review` failure for a refusal or a CLI
   usage banner — does not count toward the total;
@@ -640,6 +722,43 @@ and the findings are merged into one report. CLI overrides: `--max-diff-bytes`,
 `--chunk` / `--no-chunk`, `--exclude GLOB` (repeatable), `--include GLOB`
 (repeatable).
 
+## The attribution footer (`[jury.output]`)
+
+A markdown report ends with one footer line naming the tool and the seats that
+sat:
+
+```markdown
+<sub>🏛️ Synthesized by [ai-jury](https://github.com/berkayturanci/ai-jury) · claude, codex, agy — Cross-vendor multi-agent code review · [⭐ Star on GitHub](https://github.com/berkayturanci/ai-jury) · [Add to your repo](https://ai-jury.dev/)</sub>
+```
+
+(`--transcript` and `--verbose` use the same footer in their own wording,
+"Generated by ai-jury · <seats>".) The seats are the ones that **returned** a
+review, by their `[[agent]] name`, deduplicated and in seat order, so a seat that
+failed or abstained (answered with nothing, or refused) is not claimed; when no seat returned a review the footer is kept without a
+seat list. It is the last thing in the report, after the `## CI gate` and suggested
+patch sections.
+
+Every comment `jury` posts ends with exactly one footer: the single summary comment,
+the issue comment, the last comment of `--post-mode phased`, and the final body of
+the `--post-progress` live comment. The live comment's intermediate states, the
+`--live` per-step comments and inline comments do not carry it. On the summary
+and last phased comment it sits before the hidden incremental SHA marker, so
+`--incremental` still reads the marker from the last comment. The issue comment
+carries no SHA marker (`--incremental` is PR-only), so it ends with the footer.
+The `--post-progress`
+final body carries no SHA marker (it never has), so it ends with the footer. JSON, SARIF and `keel-reviews` output never get it. It is static text
+in a report you already chose to print or post, so it makes no request of its own.
+
+```toml
+[jury.output]
+attribution = false   # default true
+```
+
+`attribution = false`, or `--no-attribution` for one run, removes the footer (and
+its `---` rule) from stdout, `-o` and every posted comment. The value must be a
+bool: `"false"` is refused by validation, because a non-empty string would read as
+true. The key is rendering-only and is not in the cache key.
+
 ## Local result cache (`--cache`)
 
 Re-running the jury on an unchanged diff with an unchanged config wastes time and
@@ -651,8 +770,11 @@ jury cache clear           # delete all cache entries (alias: --clear-cache)
 ```
 
 The cache key covers the diff, the effective config hash, the prompt-template
-version, the package version, the context policy, and the seed — so any change to
-those is a miss (automatic invalidation). A cache hit is marked in the progress
+version, the package version, the context mode and the redaction setting, whether
+the verification round runs, the seed, whether the run is `--mock`, the review
+mode (a diff/PR or an `--issue`), a fingerprint of the repository review policy
+(`--policy`), and the version of the cache-entry format (`cache_schema`) — so any
+change to those is a miss (automatic invalidation). A cache hit is marked in the progress
 log and in the report's "Run metadata" section (`served from local cache`).
 
 It also covers the **context text**, but only where the panel is shown it: under
@@ -670,14 +792,15 @@ run under the default `hints = false` included — keeps its key.
 
 **Privacy.** A cache entry stores the full structured outcome, including agent
 review/debate/synthesis text derived from the diff. Treat the cache directory as
-sensitive — the same trust level as the diff. It defaults to `$JURY_CACHE_DIR` or
-`~/.cache/ai-jury` (override with `--cache-dir`).
+sensitive — the same trust level as the diff. It defaults to `$JURY_CACHE_DIR`,
+else `$XDG_CACHE_HOME/ai-jury`, else `~/.cache/ai-jury` (override with
+`--cache-dir`).
 
 ## Universal Agent Provider Support
 
 `ai-jury` supports **any AI agent provider**:
 
-1. **Vendor Native CLIs**: `claude` (Anthropic Claude Code), `codex` (OpenAI Codex CLI), `agy` (Google Antigravity CLI).
+1. **Vendor Native CLIs**: `claude` (Anthropic Claude Code), `codex` (OpenAI Codex CLI), `agy` (Google Antigravity CLI — opt-in only: its `--sandbox` does not confine it, so it is never in the default panel and is seated only by name).
 2. **Hosted Vendor APIs**: `vendor = "anthropic-api"` / `"openai-api"` / `"google-api"` / `"xai-api"` — no CLI install, keyed by an env-var API key.
 3. **Hosted OpenAI-Compatible APIs**: `vendor = "openai-compatible"` works with OpenRouter, DeepSeek, Groq, Mistral, Anyscale, LiteLLM, or Azure OpenAI proxies. Configurable via `endpoint`, `api_key_env`, and custom `headers`.
 4. **Local / Open-Weight Models**: `vendor = "local"` over Ollama, `llama.cpp`, vLLM, or LM Studio.
@@ -686,13 +809,24 @@ sensitive — the same trust level as the diff. It defaults to `$JURY_CACHE_DIR`
 
 ### Configuration Examples (`jury.toml`)
 
+The OpenRouter, DeepSeek and Groq seats below, and Grok written as
+`openai-compatible`, point `endpoint` at a host that is not this machine. Such an
+endpoint is refused — a hard config error, exit `2`, from `--config-validate` as
+well as from a run — unless `JURY_ALLOW_REMOTE_ENDPOINT` is set in the
+environment (see the [security note](#local-models-ollama-lm-studio-vllm-llamacpp-vendor--local)
+below). Allowed, it is still a warning, so `--strict-config` still refuses it. The
+hosted-API vendors (`anthropic-api`, `openai-api`, `google-api`, `xai-api`) have a
+fixed endpoint and need no opt-in.
+
 #### OpenRouter API (`vendor = "openai-compatible"`)
 
 ```toml
+# needs JURY_ALLOW_REMOTE_ENDPOINT=1 in the environment: without it this
+# non-loopback endpoint is refused and the run (or --config-validate) exits 2
 [[agent]]
 name = "openrouter"
 vendor = "openai-compatible"
-model = "deepseek/deepseek-r1"
+model = "anthropic/claude-opus-5.5"
 endpoint = "https://openrouter.ai/api/v1/chat/completions"
 api_key_env = "OPENROUTER_API_KEY"
 
@@ -704,10 +838,12 @@ X-Title = "ai-jury"
 #### DeepSeek API (`vendor = "openai-compatible"`)
 
 ```toml
+# needs JURY_ALLOW_REMOTE_ENDPOINT=1 in the environment: without it this
+# non-loopback endpoint is refused and the run (or --config-validate) exits 2
 [[agent]]
 name = "deepseek"
 vendor = "openai-compatible"
-model = "deepseek-reasoner"
+model = "deepseek-v4-pro"
 endpoint = "https://api.deepseek.com/v1/chat/completions"
 api_key_env = "DEEPSEEK_API_KEY"
 ```
@@ -715,6 +851,8 @@ api_key_env = "DEEPSEEK_API_KEY"
 #### Groq API (`vendor = "openai-compatible"`)
 
 ```toml
+# needs JURY_ALLOW_REMOTE_ENDPOINT=1 in the environment: without it this
+# non-loopback endpoint is refused and the run (or --config-validate) exits 2
 [[agent]]
 name = "groq"
 vendor = "openai-compatible"
@@ -730,7 +868,7 @@ api_key_env = "GROQ_API_KEY"
 [[agent]]
 name = "grok"
 vendor = "xai-api"
-model = "grok-2-latest"
+model = "grok-4.7"
 ```
 
 The `openai-compatible` spelling still works and is still supported — xAI serves
@@ -738,10 +876,12 @@ the OpenAI chat-completions shape — but it makes the seat's vendor identity
 `openai-compatible`, which is not what a Grok seat is:
 
 ```toml
+# needs JURY_ALLOW_REMOTE_ENDPOINT=1 in the environment: without it this
+# non-loopback endpoint is refused and the run (or --config-validate) exits 2
 [[agent]]
 name = "grok"
 vendor = "openai-compatible"
-model = "grok-2-latest"
+model = "grok-4.7"
 endpoint = "https://api.x.ai/v1/chat/completions"
 api_key_env = "XAI_API_KEY"
 ```
@@ -753,7 +893,7 @@ api_key_env = "XAI_API_KEY"
 [[agent]]
 name = "omni-claude"
 vendor = "openai-compatible"
-model = "anthropic/claude-3-5-sonnet"
+model = "anthropic/claude-opus-5.5"
 endpoint = "http://localhost:8000/v1/chat/completions"
 api_key_env = "OMNIROUTE_API_KEY"
 ```
@@ -782,35 +922,113 @@ model = "gpt-oss:20b"
 temperature = 1.0
 ```
 
-> **Remote Endpoint Security Note:** By default, endpoints for `vendor = "local"` and `openai-compatible` are restricted to loopback interfaces (`localhost`, `127.0.0.1`, `::1`) to guard against unintended SSRF. If pointing to a trusted remote host, set `JURY_ALLOW_REMOTE_ENDPOINT=1` in your environment.
+> **Remote Endpoint Security Note:** By default, endpoints for `vendor = "local"` and `openai-compatible` are restricted to loopback interfaces (`localhost`, `127.0.0.1`, `::1`) to guard against unintended SSRF. If pointing to a trusted remote host, set `JURY_ALLOW_REMOTE_ENDPOINT=1` in your environment (any non-empty value is read as the opt-in, `0` included). The opt-in lives in the environment rather than in `jury.toml` on purpose: a config from a checkout you did not write must not be able to grant it.
 
 #### Cursor CLI / Arbitrary CLI Agent (`vendor = "cli"`)
 
 ```toml
 # Cursor CLI (using standalone cursor-agent binary & model selection)
+# unsandboxed — runs with your permissions
 [[agent]]
 name = "cursor"
 vendor = "cli"
 command = "cursor-agent"
-extra_args = ["--print", "--trust", "--model", "claude-4.6-sonnet-medium"]
-prompt_mode = "arg"
+extra_args = ["--print", "--trust", "--mode", "ask", "--sandbox", "enabled", "--model", "claude-4.6-sonnet-medium", "--output-format", "text"]
 
 # The same CLI pointed at a Grok model: `vendor = "xai"` so the seat is counted
 # as xAI by the cross-vendor guard rather than as one more generic `cli`.
+# unsandboxed — runs with your permissions
 [[agent]]
 name = "grok-cursor"
 vendor = "xai"
 command = "cursor-agent"
-extra_args = ["-p", "--model", "cursor-grok-4.6-high-fast", "--force", "--output-format", "text"]
+extra_args = ["-p", "--trust", "--mode", "ask", "--sandbox", "enabled", "--model", "cursor-grok-4.6-high-fast", "--output-format", "text"]
 
 # Aider CLI
+# unsandboxed — runs with your permissions
 [[agent]]
 name = "aider"
 vendor = "cli"
 command = "aider"
-extra_args = ["--message"]
+extra_args = ["--chat-mode", "ask", "--dry-run", "--no-auto-commits", "--no-dirty-commits", "--no-suggest-shell-commands", "--no-auto-lint", "--no-detect-urls", "--no-gitignore", "--message"]
 prompt_mode = "arg" # "arg" (appends prompt as last argument) or "stdin" (pipes prompt to stdin)
 ```
+
+Every seat in this block is **unsandboxed — runs with your permissions**. jury
+passes a bring-your-own CLI's argv through as written, adds or checks no sandbox
+of its own, and the least-privilege audit warns about each such seat (`--strict`
+fails the run) — see [docs/security.md](security.md#bring-your-own-cli-seats).
+Such a seat also runs in the directory `jury` was started from, which on a pull
+request is the author's checkout, and both CLIs below read configuration from
+that directory. The flags narrow what each CLI does with its prompt; they do not
+stop it from obeying the checkout's own config. **Seat either only on checkouts
+you trust.**
+
+- **`cursor-agent`**: `--mode ask` is the mode its `--help` calls "Q&A style …
+  (read-only)", and `--sandbox enabled` asks for its own sandbox ("overrides
+  config" — measured, it did not change the user's `~/.cursor/cli-config.json`).
+  `--print` alone is not read-only: its `--help` says it "has access to all
+  tools, including write and shell". Measured on `cursor-agent` 2026.09.26 in an
+  empty directory, asked to create a file and run `touch`: `--print --force` did
+  both; `--print --trust` wrote the file (the shell command was refused);
+  `--print --trust --mode ask` and `--print --trust --mode ask --sandbox enabled`
+  did neither. `--trust` is what a headless run needs in a directory it has not
+  seen (without it, or `--force`/`--yolo`, it stops at a workspace-trust prompt),
+  and it trusts that directory's `.cursor/` project config too: Cursor's hooks
+  documentation says project hooks (`.cursor/hooks.json`) "run in any trusted
+  workspace", and lists a `workspaceOpen` hook that "Runs in the Cursor desktop
+  app and CLI"; its CLI MCP page says the CLI "uses the same configuration as the
+  editor", project or global. So an author's checkout can carry commands that run
+  when the seat starts. The docs do not say which other hooks, or which MCP
+  servers without `--approve-mcps`, run in `--print` mode. Never add
+  `--force`/`-f`/`--yolo`: each approves every command.
+- **`aider`**: `--message` alone is aider's normal editing mode, and aider
+  commits its edits by default. What the flags control: `--chat-mode ask` makes
+  the chat answer without editing ("never make changes"); `--dry-run` stops aider
+  applying edits and committing; `--no-auto-commits`/`--no-dirty-commits` turn off
+  its commits; `--no-suggest-shell-commands`, `--no-auto-lint`, `--no-detect-urls`
+  and `--no-gitignore` turn off shell-command suggestions, the lint run after an
+  edit, fetching URLs named in the prompt, and adding `.aider*` to `.gitignore`.
+  What they do not control: aider reads `.aider.conf.yml` from the directory it
+  runs in and from the git root, and `.env` from both. Those files can set
+  `test: true` with a `test-cmd`, `lint: true` with a `lint-cmd`, or `load:`, and
+  aider runs those commands before it reads `--message`, whatever the argv says —
+  `--test` and `--lint` are switches with no `--no-` form, and no flag stops
+  aider reading those files (`--config` and `--env-file` add a file, they do not
+  replace the ones it finds). It also writes `.aider.chat.history.md` and
+  `.aider.input.history` in the checkout, dry run or not. Checked against aider's
+  source at `main` 5dc9490 (0.86.3.dev) and ConfigArgParse `master` d8ac796.
+  Never add `--yes-always`. `--message` stays last, because `prompt_mode = "arg"`
+  appends the prompt after it.
+
+Both modes are the CLI's own promise, not something jury enforces.
+
+**How the prompt reaches each seat.** Every Cursor seat above takes the prompt on
+stdin: none sets `prompt_mode`, so the default `stdin` applies. With no prompt on
+its command line, `cursor-agent -p` reads one from stdin. Measured on
+`cursor-agent` 2026.09.26: with an empty stdin it stops with `No prompt provided
+for print mode`, and with text on stdin it goes on to the model call, as it does
+with the prompt as an argument. The account's usage limit stopped both runs before
+a reply, so a reply to a stdin prompt was not observed. The aider seat has to use
+`prompt_mode = "arg"`, because `--message` takes the prompt from its command line,
+and `arg` puts the whole prompt into one argument. Linux caps one argument at
+128 KiB: measured in a Linux container, a 131071-byte argument ran and a
+131072-byte one failed with `Argument list too long`. That is below the 200000-byte
+default of `[jury.diff] max_bytes`, and the prompt is the diff plus jury's own
+instructions, so on Linux a large diff fails that seat. macOS caps the whole
+command line at 1 MiB (`getconf ARG_MAX`). Windows caps it at 32767 characters,
+according to Microsoft's `CreateProcess` documentation; this was not measured.
+When a spawn fails this way, the seat's error names the prompt's size and
+`prompt_mode`. On Linux, give an `arg` seat a lower `max_bytes` and
+`chunk_max_bytes`, which apply to the whole panel, or use a CLI that reads stdin.
+
+Cursor's sandbox (`--sandbox enabled`) was measured on macOS only. On Linux,
+Cursor's run-modes documentation says the sandbox needs kernel 6.2 or later with
+Landlock v3 and unprivileged user namespaces, and that without them Cursor "falls
+back to asking for approval before running commands". jury has not measured
+whether a headless `--print` run on such a host then refuses the command or
+stops. On macOS, `--mode ask` alone already kept the seat from writing the file
+or running the command (the measurement above).
 
 `prompt_mode` is part of the config hash when it is written (#746), like
 `adapter`: the two modes are two invocation protocols, so a `--cache` entry made
@@ -831,6 +1049,8 @@ from ai_jury.adapters import Adapter, AgentResult, register_adapter
 
 
 class CustomCompanyAdapter(Adapter):
+    SPAWNS_PROCESS = False  # it calls a backend over the network, no subprocess
+
     def available(self) -> bool:
         return True  # whether your backend is reachable (shown by --doctor)
 
@@ -853,8 +1073,10 @@ class CustomCompanyAdapter(Adapter):
 register_adapter("company-llm", CustomCompanyAdapter)
 ```
 
-Reference it from a seat like any built-in vendor (no `command` — your `run()`
-is the invocation):
+`SPAWNS_PROCESS = False` tells the least-privilege audit the adapter runs no subprocess, so its seats are not warned about (or failed by `--strict`) as unsandboxed CLIs; leave it out (it defaults to `True`) for an adapter that spawns one.
+
+Reference it from a seat like any built-in vendor (no `command` when it sets
+`SPAWNS_PROCESS = False` — your `run()` is the invocation):
 
 ```toml
 [[agent]]

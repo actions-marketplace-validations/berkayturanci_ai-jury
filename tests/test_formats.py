@@ -79,17 +79,20 @@ class TestJSON(unittest.TestCase):
         doc = json.loads(to_json(outcome, config))
         self.assertTrue(doc["findings"])
         for f in doc["findings"]:
-            for key in (
-                "severity",
-                "file",
-                "line",
-                "claim",
-                "evidence",
-                "suggested_fix",
-                "confidence",
-                "reviewer",
-            ):
-                self.assertIn(key, f)
+            self.assertEqual(
+                list(f.keys()),
+                [
+                    "severity",
+                    "file",
+                    "line",
+                    "claim",
+                    "evidence",
+                    "suggested_fix",
+                    "confidence",
+                    "reviewer",
+                    "origin",
+                ],
+            )
             self.assertTrue(f["severity"])
             self.assertTrue(f["file"])
             self.assertTrue(f["claim"])
@@ -101,9 +104,17 @@ class TestJSON(unittest.TestCase):
         self.assertIsInstance(doc["verdicts"], list)
         self.assertTrue(doc["consensus"], "mock pipeline should produce consensus groups")
         for g in doc["consensus"]:
-            self.assertIn("representative", g)
-            self.assertIn("agreement", g)
-            self.assertIn("verification_status", g)
+            self.assertEqual(
+                list(g.keys()),
+                [
+                    "representative",
+                    "agreement",
+                    "reviewers",
+                    "bucket",
+                    "verification_status",
+                    "origin",
+                ],
+            )
             self.assertIsInstance(g["agreement"], int)
 
     def test_deterministic_across_two_runs(self):
@@ -387,6 +398,7 @@ class ReviewersArray(unittest.TestCase):
             if entry.get("role") == "chair":
                 continue
             self.assertTrue(entry["round1_ok"])
+            self.assertEqual(entry["error"], "")
             self.assertIsInstance(entry["verified_count"], int)
             self.assertGreaterEqual(entry["verified_count"], 1)
             self.assertIsInstance(entry["duration_s"], float)
@@ -432,9 +444,9 @@ class BackwardCompatibility(unittest.TestCase):
         doc = json.loads(to_json(*_mock_outcome()))
         self.assertEqual([k for k in doc if k in self.LEGACY_KEYS], self.LEGACY_KEYS)
 
-    def test_only_reviewers_was_added(self):
+    def test_only_reviewers_and_excluded_files_were_added(self):
         doc = json.loads(to_json(*_mock_outcome()))
-        self.assertEqual(set(doc) - set(self.LEGACY_KEYS), {"reviewers"})
+        self.assertEqual(set(doc) - set(self.LEGACY_KEYS), {"reviewers", "excluded_files"})
 
     def test_legacy_sections_are_byte_identical_without_the_new_key(self):
         # The strongest form of "no change": drop ``reviewers`` and the document
@@ -442,6 +454,7 @@ class BackwardCompatibility(unittest.TestCase):
         outcome, config = _mock_outcome()
         doc = json.loads(to_json(outcome, config))
         doc.pop("reviewers")
+        doc.pop("excluded_files")
         legacy = {
             "schema_version": doc["schema_version"],
             "metadata": build_run_metadata(outcome, config),
@@ -456,6 +469,7 @@ class BackwardCompatibility(unittest.TestCase):
                     "suggested_fix": f.suggested_fix,
                     "confidence": f.confidence,
                     "reviewer": f.reviewer,
+                    "origin": f.origin,
                 }
                 for f in outcome.findings
             ],

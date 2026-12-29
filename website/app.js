@@ -9,6 +9,59 @@
   var qa = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
   var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+  /* ---- Bring-your-own CLI seats (#859) -------------------------------
+     ai-jury passes a `vendor = "cli"` seat's argv through as written and adds
+     or checks no sandbox, so it runs with your permissions and the
+     least-privilege audit warns about it. The samples ask each CLI for its own
+     read-only mode — never `--force`, `--yolo` or aider's default
+     edit-and-commit mode — and every place a seat is shown carries this label.
+     The flags cover what the CLI does with its prompt, not the config it reads
+     from the checkout it runs in (aider's .aider.conf.yml/.env, Cursor's
+     .cursor/ hooks), which can run commands. The same argv is in the docs, the
+     example config and `jury init`; tests/test_sample_configs.py pins it. */
+  var UNSANDBOXED_LABEL = "unsandboxed — runs with your permissions";
+  // The two lines `jury init` writes under the label (scaffold.UNSANDBOXED_HINT,
+  // #901): the flags do not cover the config the CLI reads from the checkout.
+  var UNSANDBOXED_HINT = "# It reads its own config from the checkout it runs in, which can run commands;\n# seat it only on checkouts you trust. See docs/configuration.md.";
+  // cursor-agent: `--mode ask` is its read-only mode and `--sandbox enabled` its
+  // sandbox; `--trust` is what headless `--print` needs to start in a directory it
+  // has not seen before — and it trusts that directory's `.cursor/` hooks too.
+  var CURSOR_READ_ONLY_ARGS = ["--print", "--trust", "--mode", "ask", "--sandbox", "enabled", "--output-format", "text"];
+  // aider: ask mode answers without editing, `--dry-run` stops it applying edits
+  // or committing, and the rest turn off commits, shell suggestions, the post-edit
+  // lint run, URL fetches and the .gitignore edit. They do not stop aider reading
+  // .aider.conf.yml and .env from the checkout, which can run test/lint/load
+  // commands. `--message` goes last: the prompt is appended after it.
+  var AIDER_READ_ONLY_ARGS = [
+    "--chat-mode", "ask", "--dry-run", "--no-auto-commits", "--no-dirty-commits",
+    "--no-suggest-shell-commands", "--no-auto-lint", "--no-detect-urls", "--no-gitignore",
+    "--message"
+  ];
+  // agy: the argv `jury init --agents agy` writes (scaffold.agent_templates()).
+  // Without the first flag headless agy denies the first command a review tries
+  // and returns no review; `--sandbox` restricts its terminal but does not
+  // confine it, which is why agy is opt-in only and never in the default panel.
+  var AGY_ARGS = ["--dangerously-skip-permissions", "--sandbox"];
+  var AGY_OPT_IN_NOTE = "# Opt-in only: agy cannot be confined. Even with --sandbox it reads and writes\n# files and reaches the network, so seat it only for diffs you trust: every run\n# warns about this seat, and --strict fails on it.";
+  // A non-loopback `endpoint` is refused by `jury --config-validate` and by a run
+  // unless JURY_ALLOW_REMOTE_ENDPOINT is set (config.py, default-closed).
+  var REMOTE_ENDPOINT_NOTE = "# Remote endpoint: refused unless JURY_ALLOW_REMOTE_ENDPOINT=1 is set when you\n# validate or run (a non-loopback model server is closed by default).";
+  function isLoopbackEndpoint(url) {
+    return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(url);
+  }
+  function tomlArray(items) {
+    return "[" + items.map(function (s) { return JSON.stringify(s); }).join(", ") + "]";
+  }
+  // The attribution footer a posted report ends with (report.render_footer, #911):
+  // the tool and the seats that returned a review, in seat order. Every argument
+  // is escaped by the caller's `esc`.
+  function attributionFooter(seats, esc) {
+    var by = seats.length ? " · " + seats.map(esc).join(", ") : "";
+    return '<p class="gh-attrib">🏛️ Synthesized by <a href="https://github.com/berkayturanci/ai-jury">ai-jury</a>' + by
+      + ' — Cross-vendor multi-agent code review · <a href="https://github.com/berkayturanci/ai-jury">⭐ Star on GitHub</a>'
+      + ' · <a href="https://ai-jury.dev/">Add to your repo</a></p>';
+  }
+
   /* ---- Theme toggle ------------------------------------------------- */
   (function () {
     var btn = $("theme-toggle");
@@ -395,14 +448,20 @@
     var AGENTS = {
       claude:     { vendor: "anthropic", command: "claude" },
       codex:      { vendor: "openai", command: "codex" },
-      agy:        { vendor: "google", command: "agy" },
+      // agy is opt-in only (it cannot be confined): the seat says so (AGY_OPT_IN_NOTE).
+      agy:        { vendor: "google", command: "agy", opt_in: true, extra_args: AGY_ARGS },
       qwen:       { vendor: "local", model: "qwen2.5-coder:7b", endpoint: "http://localhost:11434/v1" },
-      deepseek:   { vendor: "openai-compatible", endpoint: "https://api.deepseek.com/v1", api_key_env: "DEEPSEEK_API_KEY", model: "deepseek-coder" },
-      openrouter: { vendor: "openai-compatible", endpoint: "https://openrouter.ai/api/v1", api_key_env: "OPENROUTER_API_KEY", model: "anthropic/claude-3.5-sonnet" },
+      // Remote endpoints: the TOML carries REMOTE_ENDPOINT_NOTE for each.
+      deepseek:   { vendor: "openai-compatible", endpoint: "https://api.deepseek.com/v1", api_key_env: "DEEPSEEK_API_KEY", model: "deepseek-v4-pro" },
+      openrouter: { vendor: "openai-compatible", endpoint: "https://openrouter.ai/api/v1", api_key_env: "OPENROUTER_API_KEY", model: "anthropic/claude-opus-5.5" },
       groq:       { vendor: "openai-compatible", endpoint: "https://api.groq.com/openai/v1", api_key_env: "GROQ_API_KEY", model: "llama-3.3-70b-versatile" },
-      grok:       { vendor: "openai-compatible", endpoint: "https://api.x.ai/v1", api_key_env: "XAI_API_KEY", model: "grok-2-latest" },
-      cursor:     { vendor: "cli", command: "cursor-agent", prompt_mode: "arg" },
-      aider:      { vendor: "cli", command: "aider", prompt_mode: "stdin" }
+      // xAI has its own first-class hosted adapter (#701): no endpoint, no opt-in.
+      grok:       { vendor: "xai-api", api_key_env: "XAI_API_KEY", model: "grok-4.7" },
+      // A bring-your-own CLI seat runs with your permissions: ai-jury knows no
+      // sandbox flag for it (privilege.py warns about every one), so the sample
+      // asks the CLI for its own read-only mode and says so on the seat (#859).
+      cursor:     { vendor: "cli", command: "cursor-agent", unsandboxed: true, extra_args: CURSOR_READ_ONLY_ARGS },
+      aider:      { vendor: "cli", command: "aider", unsandboxed: true, extra_args: AIDER_READ_ONLY_ARGS, prompt_mode: "arg" }
     };
     var LABEL = {
       claude: "Claude Code",
@@ -423,6 +482,35 @@
     // Severity used for ranking/vote logic: real-run items carry the raw
     // severity in .sev (e.g. "major") plus a bucketed .sevClass ("high").
     function sevClassOf(f) { return f.sevClass || f.sev; }
+
+    // The jury.toml the builder shows, as a pure function of the choices (no DOM),
+    // so tests/test_site_builder.py can run it and hold every output to
+    // `jury --config-validate`. "Panel vote" is `[jury] decision = "vote"`.
+    function builderToml(ags, o) {
+      var lines = ["[jury]", "rounds = " + o.rounds, 'chair = "' + (ags[0] || "claude") + '"', "verify = " + (o.verify ? "true" : "false")];
+      if (o.decision === "vote") lines.push('decision = "vote"');
+      if (o.auto) lines.push("auto_depth = true");
+      if (o.tiered) lines.push('routing = "tiered"');
+      if (o.hints) lines.push("hints = true");
+      lines.push("");
+      ags.forEach(function (n) {
+        var a = AGENTS[n];
+        if (a.unsandboxed) lines.push("# " + UNSANDBOXED_LABEL, UNSANDBOXED_HINT);
+        if (a.opt_in) lines.push(AGY_OPT_IN_NOTE);
+        if (a.endpoint && !isLoopbackEndpoint(a.endpoint)) lines.push(REMOTE_ENDPOINT_NOTE);
+        lines.push("[[agent]]");
+        lines.push('name = "' + n + '"');
+        lines.push('vendor = "' + a.vendor + '"');
+        if (a.command) lines.push('command = "' + a.command + '"');
+        if (a.endpoint) lines.push('endpoint = "' + a.endpoint + '"');
+        if (a.api_key_env) lines.push('api_key_env = "' + a.api_key_env + '"');
+        if (a.model) lines.push('model = "' + a.model + '"');
+        if (a.extra_args) lines.push("extra_args = " + tomlArray(a.extra_args));
+        if (a.prompt_mode) lines.push('prompt_mode = "' + a.prompt_mode + '"');
+        lines.push("");
+      });
+      return lines.join("\n").trim() + "\n";
+    }
 
     function selectedAgents() {
       var all = ["claude", "codex", "agy", "qwen", "deepseek", "openrouter", "groq", "grok", "cursor", "aider"];
@@ -526,24 +614,11 @@
       $("flow-note").textContent = note;
 
       // generate jury.toml
-      var lines = ["[jury]", "rounds = " + r, 'chair = "' + (ags[0] || "claude") + '"', "verify = " + (verify ? "true" : "false")];
-      if (auto) lines.push("auto_depth = true");
-      if ($("opt-tiered") && $("opt-tiered").checked) lines.push('routing = "tiered"');
-      if ($("opt-hints") && $("opt-hints").checked) lines.push("hints = true");
-      lines.push("");
-      ags.forEach(function (n) {
-        var a = AGENTS[n];
-        lines.push("[[agent]]");
-        lines.push('name = "' + n + '"');
-        lines.push('vendor = "' + a.vendor + '"');
-        if (a.command) lines.push('command = "' + a.command + '"');
-        if (a.endpoint) lines.push('endpoint = "' + a.endpoint + '"');
-        if (a.api_key_env) lines.push('api_key_env = "' + a.api_key_env + '"');
-        if (a.model) lines.push('model = "' + a.model + '"');
-        if (a.prompt_mode) lines.push('prompt_mode = "' + a.prompt_mode + '"');
-        lines.push("");
+      $("toml-out").textContent = builderToml(ags, {
+        rounds: r, verify: verify, auto: auto, decision: vm,
+        tiered: !!($("opt-tiered") && $("opt-tiered").checked),
+        hints: !!($("opt-hints") && $("opt-hints").checked)
       });
-      $("toml-out").textContent = lines.join("\n").trim() + "\n";
 
       var runBtn = $("run-btn");
       if (runBtn) {
@@ -617,9 +692,12 @@
     };
     // rank within each vocabulary (strictest first) for majority tie-breaks
     var VOTE_RANK = { "REQUEST CHANGES": 3, "COMMENT": 2, "APPROVE": 1, "NEEDS-INFO": 3, "UNCLEAR": 2, "READY": 1 };
+    // A loaded run's `info` finding (or a severity the CLI does not know, which it
+    // ranks as info) casts no vote against the change: voting.tally_votes maps
+    // critical/major to blocking, minor/nit to middling, anything else to clear.
     function agentVote(a, items, mode) {
       var v = VOTE_VOCAB[mode];
-      var mine = items.filter(function (f) { return f.by.indexOf(a) !== -1; });
+      var mine = items.filter(function (f) { return f.by.indexOf(a) !== -1 && !f.voteless; });
       if (mine.some(function (f) { return sevClassOf(f) === "high"; })) return v.blocking;
       return mine.length ? v.middling : v.clear;
     }
@@ -765,12 +843,16 @@
     function renderComments(run) {
       var html = "";
       var panel = run.ags.map(function (a) { return labelOf(run, a); }).join(", ");
+      // The posted report ends with the attribution footer, naming the seats that
+      // returned a review by their jury.toml names (a failed seat is left out).
+      var foot = attributionFooter(run.ags.filter(function (a) { return !(run.failed && run.failed[a]); })
+        .map(function (a) { return run.real ? labelOf(run, a) : a; }), esc);
 
       if (run.mode === "issue") {
         var body = verdictBadge(run)
           + (run.gaps.length ? "<ul class='gh-findings'>" + run.gaps.slice().sort(bySev).map(gapRow).join("") + "</ul>"
                              : "<p>Complete — repro, expected/actual, and scope are all present.</p>")
-          + '<div class="gh-foot">issue #42 · panel: ' + esc(panel) + " · rounds: " + (run.auto ? "auto" : run.r) + (run.verifyOn ? " · verified" : "") + (run.vm === "vote" ? " · panel vote" : " · chair decides") + "</div>";
+          + '<div class="gh-foot">issue #42 · panel: ' + esc(panel) + " · rounds: " + (run.auto ? "auto" : run.r) + (run.verifyOn ? " · verified" : "") + (run.vm === "vote" ? " · panel vote" : " · chair decides") + "</div>" + foot;
         html += commentCard(run.ags.length + "-reviewer completeness check", body);
         $("gh-comments").innerHTML = html;
         return;
@@ -787,10 +869,10 @@
         html += commentCard("Round 1 · independent review", r1);
         var dbody = run.debate ? (run.dropped.length ? "Refuted <code>" + esc(run.dropped[0].file) + "</code> as a false positive; agreed on the rest." : "Reviewers cross-examined and agreed on the findings.") : "Skipped (1 round). With debate, the panel cross-examines and filters false positives.";
         html += commentCard("Round 2 · debate", dbody);
-        var dec = verdictBadge(run) + (run.finalF.length ? "<ul class='gh-findings'>" + run.finalF.slice().sort(bySev).map(findingRow).join("") + "</ul>" : "<p>No blocking findings.</p>");
+        var dec = verdictBadge(run) + (run.finalF.length ? "<ul class='gh-findings'>" + run.finalF.slice().sort(bySev).map(findingRow).join("") + "</ul>" : "<p>No blocking findings.</p>") + foot;
         html += commentCard((run.vm === "vote" ? "Panel vote · " : "Decision · ") + panel, dec);
       } else {
-        var pbody = verdictBadge(run) + (run.finalF.length ? "<ul class='gh-findings'>" + run.finalF.slice().sort(bySev).map(findingRow).join("") + "</ul>" : "<p>No blocking findings — looks good.</p>") + '<div class="gh-foot">panel: ' + esc(panel) + " · rounds: " + (run.auto ? "auto" : run.r) + (run.verifyOn ? " · verified" : "") + (run.vm === "vote" ? " · panel vote" : "") + "</div>";
+        var pbody = verdictBadge(run) + (run.finalF.length ? "<ul class='gh-findings'>" + run.finalF.slice().sort(bySev).map(findingRow).join("") + "</ul>" : "<p>No blocking findings — looks good.</p>") + '<div class="gh-foot">panel: ' + esc(panel) + " · rounds: " + (run.auto ? "auto" : run.r) + (run.verifyOn ? " · verified" : "") + (run.vm === "vote" ? " · panel vote" : "") + "</div>" + foot;
         html += commentCard(run.ags.length + "-reviewer jury", pbody);
       }
       $("gh-comments").innerHTML = html;
@@ -941,6 +1023,7 @@
        ================================================================ */
     // Real severities are critical/major/minor/nit/info (findings.py);
     // bucket them onto the site's three sev pills and the vote logic.
+    var VOTING_SEVERITIES = ["critical", "major", "minor", "nit"];
     function sevBucket(sev) {
       var s = String(sev || "").toLowerCase();
       if (s === "critical" || s === "major" || s === "high") return "high";
@@ -988,6 +1071,7 @@
         if (loc && line !== null && line !== undefined && line !== "") loc += ":" + clip(line, 8);
         return {
           sev: clip(sev, 12) || "info", sevClass: sevBucket(sev),
+          voteless: VOTING_SEVERITIES.indexOf(String(sev || "").toLowerCase()) === -1,
           file: loc || "(no file)", title: clip(title, 300), evidence: clip(evidence, 300),
           by: by, status: typeof status === "string" ? status : ""
         };
@@ -1030,7 +1114,7 @@
       }
 
       var run = {
-        mode: "pr", real: true, ags: ags, labels: labels, chair: chair,
+        mode: "pr", real: true, ags: ags, labels: labels, chair: chair, failed: failed,
         debate: debate, verifyOn: verifyOn, pm: "single", progress: false,
         vm: vm, surfaced: items, dropped: dropped, finalF: finalF,
         verdict: verdict, verdictNote: verdictNote, tally: tally,
@@ -1240,7 +1324,7 @@
         iconKey: "claude",
         logo: "logos/claude.svg",
         color: "var(--c-claude)",
-        desc: "Autonomous agent CLI by Anthropic with direct filesystem, bash, and git tools.",
+        desc: "Anthropic's agent CLI. As a juror it runs with no tools at all (--tools \"\", --disallowed-tools, --strict-mcp-config) and reviews the diff it is handed on stdin.",
         config: '[[agent]]\nname = "claude"\nvendor = "anthropic"\ncommand = "claude"',
         command: "jury --pr 123 --chair claude"
       },
@@ -1263,13 +1347,13 @@
         name: "Google Antigravity",
         vendor: "Google DeepMind",
         cat: "assistants",
-        badge: "Native CLI",
-        badgeType: "accent",
+        badge: "Opt-in only",
+        badgeType: "unsandboxed",
         iconKey: "google",
         logo: "logos/google-antigravity.png",
         color: "var(--c-agy)",
-        desc: "Google DeepMind's autonomous agent framework and review orchestrator.",
-        config: '[[agent]]\nname = "agy"\nvendor = "google"\ncommand = "agy"',
+        desc: "Google's agent CLI. Opt-in only, never in the default panel: it cannot be confined \u2014 even with --sandbox it reads and writes files and reaches the network \u2014 so seat it only for diffs you trust. Every run warns about the seat, and --strict fails on it.",
+        config: AGY_OPT_IN_NOTE + '\n[[agent]]\nname = "agy"\nvendor = "google"\ncommand = "agy"\nextra_args = ' + tomlArray(AGY_ARGS),
         command: "jury --pr 123"
       },
       {
@@ -1277,13 +1361,13 @@
         name: "Cursor CLI",
         vendor: "Anysphere",
         cat: "assistants",
-        badge: "Agent CLI",
-        badgeType: "",
+        badge: "Unsandboxed",
+        badgeType: "unsandboxed",
         iconKey: "cursor",
         logo: "logos/cursor.svg",
         color: "var(--c-cursor)",
-        desc: "Headless CLI agent from the popular AI-native code editor.",
-        config: '[[agent]]\nname = "cursor"\nvendor = "cli"\ncommand = "cursor-agent"\nextra_args = ["--print", "--force"]\nprompt_mode = "arg"',
+        desc: "Headless CLI agent from the AI-native code editor, in its ask mode and sandbox. Unsandboxed \u2014 runs with your permissions: it trusts the checkout's .cursor/ hooks, so seat it only on checkouts you trust.",
+        config: "# " + UNSANDBOXED_LABEL + "\n" + UNSANDBOXED_HINT + '\n[[agent]]\nname = "cursor"\nvendor = "cli"\ncommand = "cursor-agent"\nextra_args = ' + tomlArray(CURSOR_READ_ONLY_ARGS),
         command: "jury --pr 123"
       },
       {
@@ -1291,13 +1375,13 @@
         name: "Aider CLI",
         vendor: "Paul Gauthier",
         cat: "assistants",
-        badge: "Terminal Agent",
-        badgeType: "",
+        badge: "Unsandboxed",
+        badgeType: "unsandboxed",
         iconKey: "aider",
         logo: "logos/aider.svg",
         color: "var(--c-aider)",
-        desc: "Popular terminal pair-programming agent driven in non-interactive review mode.",
-        config: '[[agent]]\nname = "aider"\nvendor = "cli"\ncommand = "aider"\nextra_args = ["--message"]\nprompt_mode = "arg"',
+        desc: "Terminal pair-programming agent in ask mode, as a dry run with no commits. Unsandboxed \u2014 runs with your permissions: it reads .aider.conf.yml and .env from the checkout, which can run commands, so seat it only on checkouts you trust.",
+        config: "# " + UNSANDBOXED_LABEL + "\n" + UNSANDBOXED_HINT + '\n[[agent]]\nname = "aider"\nvendor = "cli"\ncommand = "aider"\nextra_args = ' + tomlArray(AIDER_READ_ONLY_ARGS) + '\nprompt_mode = "arg"',
         command: "jury --pr 123"
       },
       {
@@ -1305,13 +1389,13 @@
         name: "Custom Agent CLI",
         vendor: "Universal CLI Adapter",
         cat: "assistants",
-        badge: "Universal Adapter",
-        badgeType: "green",
+        badge: "Unsandboxed",
+        badgeType: "unsandboxed",
         iconKey: "bot",
         logo: "logos/opencode.svg",
         color: "#10b981",
-        desc: "Wrap any arbitrary coding CLI (Goose, OpenHands, Devin) as an autonomous juror.",
-        config: '[[agent]]\nname = "my-agent"\nvendor = "cli"\ncommand = "my-tool"\nextra_args = ["review"]\nprompt_mode = "arg"',
+        desc: "Wrap any coding CLI (Goose, OpenHands, Devin) as a juror. Unsandboxed \u2014 runs with your permissions, so pass it the CLI's own read-only flags.",
+        config: "# " + UNSANDBOXED_LABEL + "\n" + UNSANDBOXED_HINT + '\n[[agent]]\nname = "my-agent"\nvendor = "cli"\ncommand = "my-tool"\nextra_args = ["review"]\nprompt_mode = "arg"',
         command: "jury --pr 123"
       },
 
@@ -1321,27 +1405,27 @@
         name: "Anthropic Claude API",
         vendor: "Anthropic",
         cat: "backends",
-        badge: "Sonnet 3.7",
+        badge: "Opus 5.5",
         badgeType: "accent",
         iconKey: "claude",
         logo: "logos/anthropic.svg",
         color: "var(--c-claude)",
         desc: "Direct Claude Sonnet/Opus API access without installing agent CLIs.",
-        config: '[[agent]]\nname = "claude-api"\nvendor = "anthropic-api"\napi_key_env = "ANTHROPIC_API_KEY"\nmodel = "claude-3-7-sonnet-20250219"',
+        config: '[[agent]]\nname = "claude-api"\nvendor = "anthropic-api"\napi_key_env = "ANTHROPIC_API_KEY"\nmodel = "claude-opus-5-5"',
         command: "ANTHROPIC_API_KEY=... jury --pr 123"
       },
       {
         id: "openai-api",
-        name: "OpenAI GPT-4o / o1",
+        name: "OpenAI API",
         vendor: "OpenAI",
         cat: "backends",
-        badge: "o1 / GPT-4o",
+        badge: "GPT-6 Sol",
         badgeType: "green",
         iconKey: "openai",
         logo: "logos/openai.svg",
         color: "var(--c-codex)",
-        desc: "Direct OpenAI API integration for o1 reasoning and GPT-4o reviews.",
-        config: '[[agent]]\nname = "codex-api"\nvendor = "openai-api"\napi_key_env = "OPENAI_API_KEY"\nmodel = "gpt-4o"',
+        desc: "Direct OpenAI API reviews without installing the Codex CLI.",
+        config: '[[agent]]\nname = "codex-api"\nvendor = "openai-api"\napi_key_env = "OPENAI_API_KEY"\nmodel = "gpt-6-sol"',
         command: "OPENAI_API_KEY=... jury --pr 123"
       },
       {
@@ -1349,13 +1433,13 @@
         name: "Google Gemini API",
         vendor: "Google AI",
         cat: "backends",
-        badge: "2.5 Pro / Flash",
+        badge: "3.8 Flash",
         badgeType: "accent",
         iconKey: "google",
         logo: "logos/googlegemini.svg",
         color: "var(--c-agy)",
-        desc: "Direct Google AI Gemini 2.5 API access with 2M token context window.",
-        config: '[[agent]]\nname = "gemini-api"\nvendor = "google-api"\napi_key_env = "GEMINI_API_KEY"\nmodel = "gemini-2.5-pro"',
+        desc: "Direct Google Gemini API access without installing an agent CLI.",
+        config: '[[agent]]\nname = "gemini-api"\nvendor = "google-api"\napi_key_env = "GEMINI_API_KEY"\nmodel = "gemini-3.8-flash"',
         command: "GEMINI_API_KEY=... jury --pr 123"
       },
       {
@@ -1363,13 +1447,13 @@
         name: "DeepSeek API",
         vendor: "DeepSeek",
         cat: "backends",
-        badge: "$0.27 / 1M",
+        badge: "V4 Pro",
         badgeType: "green",
         iconKey: "deepseek",
         logo: "logos/deepseek.svg",
         color: "var(--c-deepseek)",
-        desc: "DeepSeek-V3 and DeepSeek-R1 reasoning models via official API.",
-        config: '[[agent]]\nname = "deepseek"\nvendor = "openai-compatible"\nendpoint = "https://api.deepseek.com/v1/chat/completions"\napi_key_env = "DEEPSEEK_API_KEY"\nmodel = "deepseek-chat"',
+        desc: "DeepSeek V4 models via the official API.",
+        config: '[[agent]]\nname = "deepseek"\nvendor = "openai-compatible"\nendpoint = "https://api.deepseek.com/v1/chat/completions"\napi_key_env = "DEEPSEEK_API_KEY"\nmodel = "deepseek-v4-pro"',
         command: "JURY_ALLOW_REMOTE_ENDPOINT=1 DEEPSEEK_API_KEY=... jury --pr 123"
       },
       {
@@ -1377,26 +1461,26 @@
         name: "xAI Grok API",
         vendor: "xAI",
         cat: "backends",
-        badge: "Grok-2",
+        badge: "Grok 4.7",
         badgeType: "",
         iconKey: "xai",
         logo: "logos/xai.svg",
         color: "var(--c-grok)",
-        desc: "Direct REST API access to Grok reasoning and code models.",
-        config: '[[agent]]\nname = "grok"\nvendor = "openai-compatible"\nendpoint = "https://api.x.ai/v1/chat/completions"\napi_key_env = "XAI_API_KEY"\nmodel = "grok-2-latest"',
-        command: "JURY_ALLOW_REMOTE_ENDPOINT=1 XAI_API_KEY=... jury --pr 123"
+        desc: "Direct xAI API reviews through ai-jury's own hosted adapter (vendor = \"xai-api\"): no CLI, no endpoint to configure.",
+        config: '[[agent]]\nname = "grok"\nvendor = "xai-api"\napi_key_env = "XAI_API_KEY"\nmodel = "grok-4.7"',
+        command: "XAI_API_KEY=... jury --pr 123"
       },
       {
         id: "groq",
         name: "Groq API",
         vendor: "Groq",
         cat: "backends",
-        badge: "300+ tok/s",
+        badge: "LPU Inference",
         badgeType: "accent",
         iconKey: "groq",
         logo: "logos/groq.svg",
         color: "var(--c-groq)",
-        desc: "Ultra high-speed LPU inference engine for near-instant multi-agent debate.",
+        desc: "Groq's LPU inference service for fast multi-agent debate rounds.",
         config: '[[agent]]\nname = "groq"\nvendor = "openai-compatible"\nendpoint = "https://api.groq.com/openai/v1/chat/completions"\napi_key_env = "GROQ_API_KEY"\nmodel = "llama-3.3-70b-versatile"',
         command: "JURY_ALLOW_REMOTE_ENDPOINT=1 GROQ_API_KEY=... jury --pr 123"
       },
@@ -1405,13 +1489,13 @@
         name: "OpenRouter",
         vendor: "OpenRouter",
         cat: "backends",
-        badge: "200+ Models",
+        badge: "Unified Gateway",
         badgeType: "accent",
         iconKey: "openrouter",
         logo: "logos/openrouter.svg",
         color: "var(--c-openrouter)",
-        desc: "Unified routing gateway giving instant access to over 200 AI models.",
-        config: '[[agent]]\nname = "openrouter"\nvendor = "openai-compatible"\nendpoint = "https://openrouter.ai/api/v1/chat/completions"\napi_key_env = "OPENROUTER_API_KEY"\nmodel = "anthropic/claude-3.7-sonnet"',
+        desc: "Unified routing gateway: one key for many vendors' models.",
+        config: '[[agent]]\nname = "openrouter"\nvendor = "openai-compatible"\nendpoint = "https://openrouter.ai/api/v1/chat/completions"\napi_key_env = "OPENROUTER_API_KEY"\nmodel = "anthropic/claude-opus-5.5"',
         command: "JURY_ALLOW_REMOTE_ENDPOINT=1 OPENROUTER_API_KEY=... jury --pr 123"
       },
       {
@@ -1440,9 +1524,9 @@
         iconKey: "ollama",
         logo: "logos/ollama.svg",
         color: "var(--c-qwen)",
-        desc: "Run Qwen 2.5 Coder, Llama 3.3, and DeepSeek locally with 100% data privacy.",
+        desc: "Run Qwen 2.5 Coder, Llama 3.3, and DeepSeek locally: this seat sends the diff only to your own model server.",
         config: '[[agent]]\nname = "qwen"\nvendor = "local"\nendpoint = "http://localhost:11434/v1/chat/completions"\nmodel = "qwen2.5-coder:7b"',
-        command: "jury --preset offline --pr 123"
+        command: "jury init --preset offline && jury --pr 123"
       },
       {
         id: "vllm-local",
@@ -1455,7 +1539,7 @@
         logo: "logos/vllm.svg",
         color: "#10b981",
         desc: "Compatible with any local OpenAI-compatible HTTP inference server.",
-        config: '[[agent]]\nname = "local-vllm"\nvendor = "local"\nendpoint = "http://localhost:8000/v1/chat/completions"\nmodel = "deepseek-ai/DeepSeek-Coder-V2-Lite"',
+        config: '[[agent]]\nname = "local-vllm"\nvendor = "local"\nendpoint = "http://localhost:8000/v1/chat/completions"\nmodel = "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct"',
         command: "jury --pr 123"
       },
 
@@ -1470,9 +1554,9 @@
         iconKey: "github",
         logo: "logos/githubactions.svg",
         color: "#ffffff",
-        desc: "Official composite GitHub Action for automated PR reviews and sticky comments.",
-        config: "- uses: berkayturanci/ai-jury@v1\n  with:\n    openai-api-key: ${{ secrets.OPENAI_API_KEY }}\n    args: '--auto --post --ci --fail-on critical,major'",
-        command: "gh workflow run jury.yml"
+        desc: "Official composite GitHub Action for automated PR reviews and sticky comments. Commit both files: the keys alone do not form a panel, the jury.toml seats a hosted-API reviewer for each.",
+        config: "# .github/workflows/ai-jury.yml (a step; needs pull-requests: write)\n- uses: berkayturanci/ai-jury@v1\n  with:\n    anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}\n    openai-api-key: ${{ secrets.OPENAI_API_KEY }}\n    args: '--auto --post --ci --fail-on critical,major'\n\n# jury.toml\n[jury]\nchair = \"claude-api\"\n\n[[agent]]\nname = \"claude-api\"\nvendor = \"anthropic-api\"\nmodel = \"claude-opus-5-5\"\n\n[[agent]]\nname = \"codex-api\"\nvendor = \"openai-api\"\nmodel = \"gpt-6-sol\"",
+        command: "gh pr create  # the workflow runs on every pull request"
       },
       {
         id: "pre-commit",
@@ -1485,7 +1569,7 @@
         logo: "logos/precommit.svg",
         color: "#10b981",
         desc: "Run consensus verification locally before commits or git pushes.",
-        config: "# .pre-commit-config.yaml\nrepos:\n  - repo: https://github.com/berkayturanci/ai-jury\n    rev: v1.20.0\n    hooks:\n      - id: ai-jury\n        stages: [pre-push]",
+        config: "# .pre-commit-config.yaml\nrepos:\n  - repo: https://github.com/berkayturanci/ai-jury\n    rev: v1.28.0\n    hooks:\n      - id: ai-jury\n        stages: [pre-push]",
         command: "git push"
       },
       {
@@ -1498,8 +1582,8 @@
         iconKey: "claude",
         logo: "logos/claude.svg",
         color: "var(--c-claude)",
-        desc: "First-class Claude Code plugin and skill for direct chat reviews. Updating is not a re-install.",
-        config: "# .claude-plugin/plugin.json\n{\n  \"name\": \"ai-jury\",\n  \"description\": \"Multi-agent review jury\"\n}",
+        desc: "The ai-jury skill as a Claude Code plugin, from the repository's own marketplace. The skill shells out to jury, so the CLI is installed either way. Updating is not a re-install: plugin install is a no-op on an installed plugin.",
+        config: "# install\nclaude plugin marketplace add https://github.com/berkayturanci/ai-jury\nclaude plugin install ai-jury@ai-jury\n\n# update\nclaude plugin marketplace update ai-jury\nclaude plugin update ai-jury@ai-jury",
         command: "convene the jury on this PR"
       },
       {
@@ -1512,9 +1596,9 @@
         iconKey: "openai",
         logo: "logos/openai.svg",
         color: "var(--c-codex)",
-        desc: "First-class OpenAI Codex CLI plugin registration.",
-        config: '# .codex-plugin/plugin.json\n{\n  "name": "ai-jury",\n  "command": "jury"\n}',
-        command: "codex plugins run ai-jury"
+        desc: "The ai-jury skill as a Codex plugin: add the repository as a marketplace, then add the plugin from it. The skill shells out to jury, so the CLI is installed either way.",
+        config: "# install\ncodex plugin marketplace add https://github.com/berkayturanci/ai-jury\ncodex plugin add ai-jury@ai-jury\n\n# update\ncodex plugin marketplace upgrade\ncodex plugin add ai-jury@ai-jury",
+        command: "convene the jury on this PR"
       },
       {
         id: "homebrew",

@@ -141,15 +141,19 @@ DEFAULT_MIN_VENDORS = 2
 def _non_negative_int(value, default: int) -> int:
     """A non-negative int from raw config data, falling back to ``default``.
 
-    A malformed value falls back to the default rather than raising: the default
-    is the *safe* direction for a fail-closed gate, and a typo in a CI knob must
-    not stop a review from running.
+    ``validate_config`` refuses a malformed or negative value (docs audit
+    2026-09-29), so a run started from ``jury`` never reaches the fallback. It is
+    for a Python caller that materialises without validating: there, a
+    malformed value falls back to the default rather than raising, because the
+    default is the *safe* direction for a fail-closed gate. A negative value
+    falls back too — clamping it to ``0`` used to turn ``min_vendors = -1``
+    into "guard off", the one direction a fail-closed gate must never drift.
     """
     try:
         number = int(value)
     except (TypeError, ValueError):
         return default
-    return max(0, number)
+    return number if number >= 0 else default
 
 
 DEFAULT_CONFIG: dict = {
@@ -299,6 +303,13 @@ GENERIC_VENDOR = "cli"
 #: sandbox flag to add or remove for them (issue #701).
 GENERIC_CLI_VENDORS = ("cli", "xai")
 
+#: The built-in adapters that spawn ``command`` rather than make an HTTP call:
+#: every known vendor that is not a commandless one (claude, codex, agy and the
+#: bring-your-own CLI). None of them reads ``endpoint`` — ``make_adapter`` picks
+#: them by adapter key before it looks at ``endpoint`` — so an ``endpoint`` on
+#: one of these seats is refused by :func:`validate_config` (#901 review).
+CLI_ADAPTERS: tuple[str, ...] = tuple(v for v in KNOWN_VENDORS if v not in _NO_COMMAND_VENDORS)
+
 #: Vendors registered at runtime through ``adapters.register_adapter`` — the
 #: documented extension point for a custom adapter. Registering an adapter is
 #: what makes a vendor name *known*: without it the name is a typo as far as
@@ -313,6 +324,58 @@ def register_vendor(vendor: str) -> None:
     name = normalise_vendor(vendor)
     if name:
         _REGISTERED_VENDORS.add(name)
+
+
+#: Adapter keys registered at runtime, and whether the registered class spawns a
+#: process (#901 review). ``adapters.register_adapter`` records it here, beside
+#: the class it stores, so :func:`spawns_process` can answer for a custom adapter
+#: without importing ``adapters``. A registration replaces the built-in answer
+#: for the same key, exactly as it replaces the built-in class.
+_REGISTERED_ADAPTER_SPAWNS: dict[str, bool] = {}
+
+
+def register_adapter_transport(adapter: str, *, spawns: bool) -> None:
+    """Record whether the adapter registered under *adapter* spawns a process."""
+    name = normalise_vendor(adapter)
+    if name:
+        _REGISTERED_ADAPTER_SPAWNS[name] = spawns
+
+
+def spawns_process(spec) -> bool:
+    """Whether the adapter ``make_adapter`` builds for *spec* spawns a CLI (pure).
+
+    The least-privilege audit must ask this of the same selection the spawner
+    makes (#901 review): it used to skip any seat with an ``endpoint``, while
+    ``make_adapter`` picks the adapter by key first and ignores ``endpoint`` on
+    every CLI adapter — so a ``cli`` aider seat with a stray ``endpoint`` ran
+    aider and was audited as an HTTP seat, clean.
+
+    It lives here, not in ``adapters``, so ``privilege`` can ask it without an
+    import cycle (``adapters`` imports ``privilege`` for ``enforce_read_only``;
+    CodeQL ``py/cyclic-import``). It follows ``adapters.adapter_class`` step for
+    step, and ``tests/test_privilege.py`` holds the two to the same answer for
+    every built-in key, a registered HTTP and a registered CLI adapter, and each
+    fallback shape:
+
+    1. a registered key: what the registered class declares — its
+       ``SPAWNS_PROCESS`` attribute, ``True`` unless it says otherwise (#903);
+    2. a built-in key: HTTP for the commandless ones (``local``, the hosted APIs,
+       ``openai-compatible``), a process for :data:`CLI_ADAPTERS`;
+    3. no adapter for the key: HTTP when the seat names an ``endpoint``, or an
+       ``api_key_env`` with no ``command`` (the OpenAI-compatible adapter);
+       otherwise a process (the generic CLI adapter, or agy's with no command).
+    """
+    key = spec_adapter(spec)
+    if key in _REGISTERED_ADAPTER_SPAWNS:
+        return _REGISTERED_ADAPTER_SPAWNS[key]
+    if key in _NO_COMMAND_VENDORS:
+        return False
+    if key in CLI_ADAPTERS:
+        return True
+    command = getattr(spec, "command", "") or ""
+    return not (
+        getattr(spec, "endpoint", None) or (getattr(spec, "api_key_env", None) and not command)
+    )
 
 
 def recognised_vendors() -> tuple[str, ...]:
@@ -486,11 +549,16 @@ KNOWN_JURY_KEYS = (
     "theater_style",
     # Large-diff handling (issue #31); a nested table, like `ci`/`context`.
     "diff",
+    # The report footer (issue #911); a nested table too. Rendering-only:
+    # not in `config_hash`.
+    "output",
     # Risk-aware tiered model routing (issue #524) and the static-analysis
     # pre-pass (issue #523). Both are read by `_from_dict` and documented in
     # docs/configuration.md, so `--strict-config` must not reject them (#715).
     "routing",
     "hints",
+    # Pre-existing findings gating option (issue #976): "report" | "ignore".
+    "pre_existing",
 )
 KNOWN_AGENT_KEYS = (
     "name",
@@ -558,6 +626,12 @@ DEFAULT_TIER = "frontier"
 KNOWN_ROUTINGS = ("standard", "tiered")
 DEFAULT_ROUTING = "standard"
 
+#: Accepted values for ``[jury] pre_existing`` (issue #976). ``report`` (default)
+#: treats pre-existing findings as normal reportable/blocking findings in the CI gate;
+#: ``ignore`` treats them as non-blocking in ``ai_jury.ci.evaluate_ci``.
+KNOWN_PRE_EXISTINGS = ("report", "ignore")
+DEFAULT_PRE_EXISTING = "report"
+
 
 class ConfigError(Exception):
     """Raised when a jury configuration is invalid."""
@@ -567,8 +641,8 @@ class ConfigError(Exception):
 # reject the same shapes and must say the same thing (issue #716, review r1):
 # `validate_config` collects them into its error list, and `_from_dict` raises
 # one directly for a config that reached materialisation unvalidated —
-# `load_config` defaults to `validate=False` and `jury run-agent` deliberately
-# keeps it that way so one seat's mistake cannot stop a single-seat run.
+# `load_config` defaults to `validate=False`, and a Python caller that loads a
+# config without asking for validation reaches `_from_dict` directly.
 #
 # Every message names the AGENT and, where it helps, the header NAME, and none
 # of them quotes the offending VALUE back: a header is exactly where an
@@ -662,7 +736,39 @@ _NUMERIC_BOUNDS: dict[str, tuple[int, str, bool]] = {
     # Large-diff handling (issue #31).
     "diff.max_bytes": (1, "a positive integer", True),
     "diff.chunk_max_bytes": (1, "a positive integer", True),
+    # The fail-closed CI guards (docs audit 2026-09-29). Both used to be clamped
+    # rather than checked: `min_vendors = -1` or `--min-vendors -5` became 0,
+    # which is the documented opt-out, so a typo turned the cross-vendor guard
+    # off and nothing said so.
+    "ci.min_vendors": (0, "an integer >= 0", True),
+    "ci.min_reviews": (0, "an integer >= 0", True),
 }
+
+
+#: The boolean `[jury]` settings `validate_config` type-checks, as dotted paths
+#: under `[jury]` (docs audit 2026-09-29). `theater` and `output.attribution`
+#: are checked on their own, above this table's reader, with the same message.
+_BOOL_SETTINGS: tuple[str, ...] = (
+    "parallel",
+    "verify",
+    "anonymize_debate",
+    "prefer_non_reviewer_chair",
+    "demote_local_only",
+    "early_stop",
+    "auto_depth",
+    "transcript",
+    "hints",
+    "ci.ignore_unverified",
+    "context.redact_secrets",
+    "diff.chunk",
+    "diff.exclude_generated",
+)
+
+#: `[jury.context] mode` values; `_context_from_dict` reads anything else as the first.
+KNOWN_CONTEXT_MODES: tuple[str, ...] = ("diff-only", "expanded")
+
+#: `[[agent]] prompt_mode` values, as `GenericCLIAdapter._prompt_mode` reads them.
+KNOWN_PROMPT_MODES: tuple[str, ...] = ("stdin", "arg")
 
 
 def bound_error(setting: str, value, where: str | None = None) -> str | None:
@@ -791,6 +897,46 @@ def validate_config(data: dict, strict: bool = False) -> list:
     ):
         errors.append(f"jury.routing must be one of {', '.join(KNOWN_ROUTINGS)} (got {routing!r}).")
 
+    # Pre-existing findings gating option (hard when present and not known, issue #976).
+    pre_existing = jury.get("pre_existing")
+    if pre_existing is not None and (
+        not isinstance(pre_existing, str) or pre_existing.strip().lower() not in KNOWN_PRE_EXISTINGS
+    ):
+        errors.append(
+            f"jury.pre_existing must be one of {', '.join(KNOWN_PRE_EXISTINGS)} (got {pre_existing!r})."
+        )
+
+    # The attribution footer (issue #911) is a bool, like `theater`: a string
+    # "false" is truthy, so accepting it would keep the footer the operator turned off.
+    output_cfg = jury.get("output")
+    if isinstance(output_cfg, dict):
+        attribution = output_cfg.get("attribution")
+        if attribution is not None and not isinstance(attribution, bool):
+            errors.append(f"jury.output.attribution must be true or false (got {attribution!r}).")
+
+    # Every other boolean switch (hard, docs audit 2026-09-29), for the reason
+    # #911 gave `attribution`: they were read with `bool(...)`, and the string
+    # "false" is truthy, so `verify = "false"` ran verification, passing
+    # `--strict-config`. TOML has real booleans; a quoted one is a mistake.
+    for dotted in _BOOL_SETTINGS:
+        table, _, key = dotted.rpartition(".")
+        holder = jury.get(table) if table else jury
+        value = holder.get(key) if isinstance(holder, dict) else None
+        if value is not None and not isinstance(value, bool):
+            errors.append(f"jury.{dotted} must be true or false (got {value!r}).")
+    # `[jury.context] mode` (hard, same audit): anything else was quietly read as
+    # "diff-only", so `mode = "expand"` reviewed without the context asked for.
+    context_mode = (
+        jury.get("context", {}).get("mode") if isinstance(jury.get("context"), dict) else None
+    )
+    if context_mode is not None and not (
+        isinstance(context_mode, str) and context_mode.strip().lower() in KNOWN_CONTEXT_MODES
+    ):
+        errors.append(
+            f"jury.context.mode must be one of {', '.join(KNOWN_CONTEXT_MODES)} "
+            f"(got {context_mode!r})."
+        )
+
     # Adaptive rounds (issue #40): max_rounds >= 1 (hard); early_stop is a bool.
     max_rounds_error = bound_error("max_rounds", jury.get("max_rounds"))
     if max_rounds_error:
@@ -817,6 +963,16 @@ def validate_config(data: dict, strict: bool = False) -> list:
             message = fail_on_error(
                 fail_on if isinstance(fail_on, list) else [fail_on], "jury.ci.fail_on"
             )
+            if message:
+                errors.append(message)
+        # The fail-closed guards (hard, docs audit 2026-09-29): a negative or
+        # non-integer value used to be clamped or defaulted at load, so
+        # `min_vendors = -1` silently disabled the cross-vendor guard and
+        # `min_reviews = "lots"` silently read as "off", both passing
+        # `--strict-config`. Same table and message as the `--min-vendors` /
+        # `--min-reviews` flags.
+        for key in ("min_vendors", "min_reviews"):
+            message = bound_error(f"ci.{key}", ci_cfg.get(key))
             if message:
                 errors.append(message)
 
@@ -894,6 +1050,19 @@ def validate_config(data: dict, strict: bool = False) -> list:
         # requires a non-empty ``command``.
         command = agent.get("command", "")
         has_endpoint = bool(agent.get("endpoint"))
+        # A CLI adapter does not read `endpoint` (#901 review): `make_adapter`
+        # selects it by key and spawns `command` whatever `endpoint` says. The key
+        # was worse than unused — it made this check treat the seat as HTTP, skip
+        # every `command` rule below, and made the least-privilege audit skip the
+        # seat — so a seat that runs a CLI and names an endpoint is refused, and
+        # its `command` is still checked.
+        if has_endpoint and adapter in CLI_ADAPTERS:
+            errors.append(
+                f"agent '{label}' names an 'endpoint', but its adapter '{adapter}' "
+                f"runs 'command' and never reads one; remove 'endpoint', or use "
+                f"vendor/adapter 'local' or 'openai-compatible' for an HTTP seat."
+            )
+            has_endpoint = False
         # Asked of the ADAPTER, not the vendor (#705): whether a seat needs a
         # `command` is a fact about how it is invoked. `vendor = "openai",
         # adapter = "cli"` runs a CLI and needs one; `vendor = "openai",
@@ -916,7 +1085,13 @@ def validate_config(data: dict, strict: bool = False) -> list:
                 errors.extend(e_errors)
                 warnings.extend(e_warnings)
         elif not command:
-            errors.append(f"agent '{label}' is missing a non-empty 'command'.")
+            # A custom adapter registered with `SPAWNS_PROCESS = False` is its own
+            # invocation — its `run()` calls the backend — so it has no `command`
+            # to be missing (docs audit 2026-09-29). docs/configuration.md has
+            # always shown such a seat without one, and this refused it. A
+            # registered adapter that spawns still needs one, like a built-in CLI.
+            if _REGISTERED_ADAPTER_SPAWNS.get(adapter) is not False:
+                errors.append(f"agent '{label}' is missing a non-empty 'command'.")
         elif _is_relative_path_command(command):
             # A relative path with separators (e.g. ./tools/codex, bin/agy) could
             # resolve a binary from an attacker-influenced location (#293/F-6).
@@ -933,6 +1108,22 @@ def validate_config(data: dict, strict: bool = False) -> list:
                 f"agent '{label}' command '{command}' is not an absolute path; "
                 f"{_REQUIRE_ABSOLUTE_COMMAND_ENV} requires every agent command to "
                 f"be an absolute path."
+            )
+
+        # `enabled` and `prompt_mode` (hard, docs audit 2026-09-29): `enabled =
+        # "false"` is truthy and seated the agent it meant to bench, and any
+        # `prompt_mode` but "arg" was read as "stdin", so `prompt_mode = "args"`
+        # piped the prompt to a CLI that expected it on argv.
+        enabled_value = agent.get("enabled")
+        if enabled_value is not None and not isinstance(enabled_value, bool):
+            errors.append(f"agent '{label}' enabled must be true or false (got {enabled_value!r}).")
+        prompt_mode = agent.get("prompt_mode")
+        if prompt_mode is not None and not (
+            isinstance(prompt_mode, str) and prompt_mode.lower() in KNOWN_PROMPT_MODES
+        ):
+            errors.append(
+                f"agent '{label}' prompt_mode must be one of "
+                f"{', '.join(KNOWN_PROMPT_MODES)} (got {prompt_mode!r})."
             )
 
         # Per-agent timeout (hard if present and invalid).
@@ -1048,8 +1239,13 @@ def validate_config(data: dict, strict: bool = False) -> list:
 
     # Chair must reference an enabled agent (soft). The literal "rotate" is a
     # valid special value (deterministic per-run rotation) and never warns.
-    chair = jury.get("chair", "claude")
-    if enabled_names and chair != "rotate" and chair not in enabled_names:
+    # Only a chair the operator WROTE is checked (docs audit 2026-09-29): an
+    # absent one is `default_chair`, the first enabled agent, which is enabled
+    # by construction. This used to assume `claude`, so a config with no
+    # `claude` seat and no `chair` failed `--strict-config` over a value the run
+    # never used.
+    chair = jury.get("chair")
+    if chair is not None and enabled_names and chair != "rotate" and chair not in enabled_names:
         warnings.append(
             f"jury.chair '{chair}' is not an enabled agent (enabled: "
             f"{', '.join(sorted(enabled_names)) or 'none'}); the first "
@@ -1134,9 +1330,10 @@ class AgentSpec:
         # `adapter = "CLI"` and `adapter = "cli"` name one protocol, so they must
         # be one string before any lookup sees them. A key that is *present* but
         # normalises to nothing — `7`, `"   "` — is refused here rather than read
-        # as "unset": `validate_config` already calls it an unknown adapter, and
-        # `jury run-agent` builds seats without validating, so treating it as a
-        # fallback to the vendor let that one path run what the other two refused.
+        # as "unset": `validate_config` already calls it an unknown adapter, and a
+        # caller of `load_config` (default `validate=False`) or of `make_adapter`
+        # builds seats without validating, so treating it as a fallback to the
+        # vendor let that path run what validation refused.
         if self.adapter is not None:
             key = normalise_vendor(self.adapter)
             if not key:
@@ -1209,6 +1406,18 @@ class DiffConfig:
     include: list[str] = field(default_factory=list)
 
 
+@dataclass
+class OutputConfig:
+    """The markdown report's footer (issue #911).
+
+    ``attribution`` keeps the ai-jury footer that ends the markdown report and
+    every comment ``jury`` posts, now naming the seats that returned a review.
+    ``False`` removes it. Rendering-only, so it is not in ``config_hash``.
+    """
+
+    attribution: bool = True
+
+
 #: Known keys inside each nested ``[jury.*]`` table (issue #719).
 #:
 #: Every one is DERIVED from the dataclass the matching ``*_from_dict`` reader
@@ -1225,15 +1434,17 @@ class DiffConfig:
 KNOWN_CI_KEYS = tuple(f.name for f in dataclass_fields(CiConfig))
 KNOWN_CONTEXT_KEYS = tuple(f.name for f in dataclass_fields(ContextConfig))
 KNOWN_DIFF_KEYS = tuple(f.name for f in dataclass_fields(DiffConfig))
+KNOWN_OUTPUT_KEYS = tuple(f.name for f in dataclass_fields(OutputConfig))
 
 #: The nested ``[jury.*]`` tables ``_from_dict`` reads, and the keys each one
-#: knows. ``ci``/``context``/``diff`` are the complete set: every other member of
+#: knows. ``ci``/``context``/``diff``/``output`` are the complete set: every other member of
 #: ``KNOWN_JURY_KEYS`` is a scalar (``theater`` is a bool, ``routing`` a string),
 #: so there is no other sub-table for a typo to disappear into.
 KNOWN_NESTED_JURY_KEYS: dict[str, tuple[str, ...]] = {
     "ci": KNOWN_CI_KEYS,
     "context": KNOWN_CONTEXT_KEYS,
     "diff": KNOWN_DIFF_KEYS,
+    "output": KNOWN_OUTPUT_KEYS,
 }
 
 
@@ -1248,6 +1459,8 @@ class JuryConfig:
     ci: CiConfig = field(default_factory=CiConfig)
     context: ContextConfig = field(default_factory=ContextConfig)
     diff: DiffConfig = field(default_factory=DiffConfig)
+    # The markdown report's footer (issue #911).
+    output: OutputConfig = field(default_factory=OutputConfig)
     # Optional run seed. Controls the shared run RNG used by randomized
     # orchestration features (see orchestrator.run_jury). LLM output itself
     # is never made deterministic by this; only the orchestration around it.
@@ -1324,6 +1537,8 @@ class JuryConfig:
     routing: str = DEFAULT_ROUTING
     # Pre-pass static analysis hints (issue #523): inject linter hints into prompt context
     hints: bool = False
+    # Pre-existing findings gating option (issue #976): "report" | "ignore".
+    pre_existing: str = DEFAULT_PRE_EXISTING
 
     def __post_init__(self) -> None:
         # The single normalisation point for `routing`, for the reason
@@ -1335,6 +1550,12 @@ class JuryConfig:
         # takes the `standard` path while claiming to be something else.
         routing = str(self.routing).strip().lower() if isinstance(self.routing, str) else ""
         self.routing = routing if routing in KNOWN_ROUTINGS else DEFAULT_ROUTING
+        pre_existing = (
+            str(self.pre_existing).strip().lower() if isinstance(self.pre_existing, str) else ""
+        )
+        self.pre_existing = (
+            pre_existing if pre_existing in KNOWN_PRE_EXISTINGS else DEFAULT_PRE_EXISTING
+        )
 
     @property
     def effective_max_rounds(self) -> int:
@@ -1346,12 +1567,26 @@ class JuryConfig:
         return [a for a in self.agents if a.enabled]
 
 
+def default_chair(agents) -> str:
+    """The chair a config that names none gets: its first ENABLED agent (pure).
+
+    The one reader of the default (docs audit 2026-09-29), so validation and the
+    run cannot disagree about it. A disabled first seat is skipped because it
+    cannot chair; with no enabled seat the first seat stands (the run then falls
+    back to the first usable agent), and with no seat at all ``claude``.
+    """
+    for agent in agents:
+        if agent.enabled:
+            return agent.name
+    return agents[0].name if agents else "claude"
+
+
 def _ci_from_dict(data: dict) -> CiConfig:
     # `ConfigError`, not the `AttributeError` a `.get` on a string would raise:
-    # materialisation is reached WITHOUT validation on real paths — `load_config`
-    # defaults to `validate=False` and `jury run-agent` keeps it that way — and
-    # those callers handle `ConfigError` (`run-agent` prints it and exits 2)
-    # where a traceback would just be a crash (issue #729, following #716).
+    # materialisation is reached WITHOUT validation whenever a caller uses
+    # `load_config`'s default `validate=False` (a Python caller; `jury run-agent`
+    # validates since #903), and such a caller can handle `ConfigError` where a
+    # traceback would just be a crash (issue #729, following #716).
     if not isinstance(data, dict):
         raise ConfigError(_nested_table_message("ci"))
     fail_on = data.get("fail_on", ["critical", "major"])
@@ -1370,9 +1605,15 @@ def _context_from_dict(data: dict) -> ContextConfig:
     if not isinstance(data, dict):
         raise ConfigError(_nested_table_message("context"))
     mode = str(data.get("mode", "diff-only")).strip().lower()
-    if mode not in ("diff-only", "expanded"):
-        mode = "diff-only"
+    if mode not in KNOWN_CONTEXT_MODES:
+        mode = KNOWN_CONTEXT_MODES[0]
     return ContextConfig(mode=mode, redact_secrets=bool(data.get("redact_secrets", True)))
+
+
+def _output_from_dict(data: dict) -> OutputConfig:
+    if not isinstance(data, dict):
+        raise ConfigError(_nested_table_message("output"))
+    return OutputConfig(attribution=bool(data.get("attribution", True)))
 
 
 def _str_list(value) -> list[str]:
@@ -1456,11 +1697,10 @@ def _from_dict(data: dict) -> JuryConfig:
         #
         # It raises `ConfigError` rather than falling through to an
         # `AttributeError` from `.items()`, because materialisation is reached
-        # WITHOUT validation on real paths (review r1): `load_config` defaults
-        # to `validate=False`, and `jury run-agent` keeps it that way on purpose
-        # so one seat's mistake cannot stop a single-seat run. Those callers
-        # already handle `ConfigError` — `run-agent` prints it and exits 2 —
-        # and an uncaught traceback would be a regression for them, not a fix.
+        # WITHOUT validation whenever a caller uses `load_config`'s default
+        # `validate=False` (review r1) — a Python caller; `jury run-agent`
+        # validates since #903. Such a caller can handle `ConfigError`, and an
+        # uncaught traceback would be a regression for it, not a fix.
         # The messages are the shared builders, so the two paths say the same
         # thing and neither echoes the value.
         #
@@ -1512,7 +1752,7 @@ def _from_dict(data: dict) -> JuryConfig:
         )
     return JuryConfig(
         rounds=int(jury.get("rounds", 2)),
-        chair=jury.get("chair", agents[0].name if agents else "claude"),
+        chair=jury.get("chair", default_chair(agents)),
         timeout=default_timeout,
         parallel=bool(jury.get("parallel", True)),
         verify=bool(jury.get("verify", True)),
@@ -1520,6 +1760,7 @@ def _from_dict(data: dict) -> JuryConfig:
         ci=_ci_from_dict(jury.get("ci", {})),
         context=_context_from_dict(jury.get("context", {})),
         diff=_diff_from_dict(jury.get("diff", {})),
+        output=_output_from_dict(jury.get("output", {})),
         seed=_seed_from_dict(jury),
         anonymize_debate=bool(jury.get("anonymize_debate", True)),
         prefer_non_reviewer_chair=bool(jury.get("prefer_non_reviewer_chair", False)),
@@ -1540,6 +1781,10 @@ def _from_dict(data: dict) -> JuryConfig:
         # in step (#747).
         routing=jury.get("routing", DEFAULT_ROUTING),
         hints=bool(jury.get("hints", False)),
+        pre_existing=(
+            str(jury.get("pre_existing", DEFAULT_PRE_EXISTING)).strip().lower()
+            or DEFAULT_PRE_EXISTING
+        ),
     )
 
 
@@ -1585,6 +1830,10 @@ def config_hash(config: JuryConfig) -> str:
         # in the CHANGELOG, since a user's first run after the bump is a full one.
         "hints": config.hints,
         "routing": config.routing,
+        # `pre_existing` is deliberately omitted from `config_hash` (like
+        # `ci.min_reviews` and `decision`): it changes neither orchestration nor
+        # what the panel finds, only the post-review `evaluate_ci` gate, which
+        # runs on cached outcomes too (#976).
         "ci": {
             "fail_on": list(config.ci.fail_on),
             "ignore_unverified": config.ci.ignore_unverified,

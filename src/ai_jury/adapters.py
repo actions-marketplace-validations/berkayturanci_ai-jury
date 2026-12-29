@@ -16,6 +16,7 @@ real adapter so it is not exposed in the process list (issue #287):
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -154,6 +155,12 @@ ERR_NONZERO_EXIT = "nonzero_exit"
 ERR_EMPTY_OUTPUT = "empty_output"
 ERR_SPAWN_FAILED = "spawn_failed"
 ERR_RATE_LIMITED = "rate_limited"
+# The account's usage / quota allowance is spent (issue #975): codex "You've hit
+# your usage limit ... try again at 3:40 PM", agy/Gemini "RESOURCE_EXHAUSTED ...
+# Resets in 34h". Unlike ERR_RATE_LIMITED (a burst limit that clears in seconds)
+# this clears in hours or days, so it is deliberately NOT in
+# RETRYABLE_ERROR_CODES: a retry only burns the backoff before failing again.
+ERR_QUOTA_EXHAUSTED = "quota_exhausted"
 # Local/HTTP adapter could not reach its server (issue #43): connection refused,
 # DNS failure, or the local model server is not running.
 ERR_CONNECTION = "connection_error"
@@ -187,6 +194,7 @@ ERROR_CODES = frozenset(
         ERR_EMPTY_OUTPUT,
         ERR_SPAWN_FAILED,
         ERR_RATE_LIMITED,
+        ERR_QUOTA_EXHAUSTED,
         ERR_CONNECTION,
         ERR_MISSING_API_KEY,
         ERR_INVALID_API_KEY,
@@ -236,6 +244,17 @@ _AUTH_RE = _keyword_pattern(
     "credential",
     "credentials",
 )
+# Checked BEFORE the rate-limit group (#975): these would otherwise be swallowed
+# by the bare "quota" keyword and retried for a reset that is hours away. A bare
+# "quota exceeded" stays rate_limited (often a per-minute quota).
+_QUOTA_EXHAUSTED_RE = _keyword_pattern(
+    "usage limit",
+    "resource exhausted",
+    "exceeded your current quota",
+    "out of credits",
+    "insufficient quota",
+    "insufficient credits",
+)
 _RATE_LIMIT_RE = _keyword_pattern("rate limit", "429", "quota", "too many requests")
 _PERMISSION_RE = _keyword_pattern(
     "permission",
@@ -259,6 +278,8 @@ def classify_stderr(returncode: int, stderr: str) -> str:
     text = (stderr or "").lower()
     if _AUTH_RE.search(text):
         return ERR_AUTH_REQUIRED
+    if _QUOTA_EXHAUSTED_RE.search(text):
+        return ERR_QUOTA_EXHAUSTED
     if _RATE_LIMIT_RE.search(text):
         return ERR_RATE_LIMITED
     if _PERMISSION_RE.search(text):
@@ -773,6 +794,15 @@ class Adapter:
     #: cannot know what an operator's own binary expects of its directory.
     ISOLATE_REVIEW_CWD = False
 
+    #: Whether this adapter runs its agent as a subprocess — the question the
+    #: least-privilege audit asks before it looks for a sandbox. ``True`` unless a
+    #: class says otherwise: the HTTP adapters (``LocalAdapter`` and the
+    #: hosted-API ones) set ``False``, and so can a custom adapter that calls its
+    #: backend over the network from ``run()`` (#903). ``register_adapter`` reads
+    #: it, and only an explicit ``False`` opts out; a registered class that spawns
+    #: a CLI and sets ``False`` would escape the audit, so the default is the safe one.
+    SPAWNS_PROCESS = True
+
     # Args passed to the CLI to print its version. Subclasses override if the CLI
     # uses a different verb/flag (e.g. ``codex --version``).
     _VERSION_ARGS = ("--version",)
@@ -1118,7 +1148,9 @@ class CodexAdapter(Adapter):
     def build_argv(self, prompt: str) -> list[str]:
         del prompt
         extra = _read_only_extra_args(self.spec)
-        added = [f for f in (self._SKIP_GIT_CHECK, self._EPHEMERAL) if f not in extra]
+        # Only an option counts as present: after `--` it is prompt text (#908 review).
+        options = privilege._codex_options(extra)
+        added = [f for f in (self._SKIP_GIT_CHECK, self._EPHEMERAL) if f not in options]
         return self._head_argv() + added + extra
 
     def build_write_argv(self, prompt: str) -> list[str]:
@@ -1362,6 +1394,7 @@ class LocalAdapter(Adapter):
 
     SUPPORTS_HEADLESS = True
     SUPPORTS_MODEL_SELECTION = True
+    SPAWNS_PROCESS = False  # plain HTTP, no subprocess
 
     @property
     def endpoint(self) -> str:
@@ -1632,6 +1665,7 @@ class _HostedApiAdapter(Adapter):
 
     SUPPORTS_HEADLESS = True
     SUPPORTS_MODEL_SELECTION = True
+    SPAWNS_PROCESS = False  # plain HTTP, no subprocess
 
     # The environment variable this vendor's credential is read FROM. A name,
     # never a value — deliberately not called `_API_KEY_*`: the constant holds
@@ -2062,8 +2096,11 @@ class MockAdapter(Adapter):
         timeout: int | None = None,
         role_policy=None,
     ) -> AgentResult:
-        del prompt, timeout, role_policy
+        del timeout, role_policy
         n = self.name
+        emit_origin = "```json" not in (prompt or "") or '"origin"' in (prompt or "")
+        origin_intro = '"origin": "introduced", ' if emit_origin else ""
+        origin_pre = '"origin": "pre_existing", ' if emit_origin else ""
         if phase == "review":
             body = (
                 # The two lines the review prompt asks every reviewer to open
@@ -2081,12 +2118,12 @@ class MockAdapter(Adapter):
                 f'"claim": "{n}: unchecked return value may swallow an error", '
                 '"evidence": "the added code ignores the return value of int(x)", '
                 '"suggested_fix": "check the result and raise on failure", '
-                f'"confidence": "high", "reviewer": "{n}"}},\n'
+                f'"confidence": "high", {origin_intro}"reviewer": "{n}"}},\n'
                 '  {"severity": "minor", "file": "src/example.py", "line": 7, '
                 f'"claim": "{n}: missing docstring", '
-                '"evidence": "the new function parse() has no docstring", '
+                '"evidence": "the existing function parse() has no docstring", '
                 '"suggested_fix": "add a one-line docstring", '
-                f'"confidence": "medium", "reviewer": "{n}"}}\n'
+                f'"confidence": "medium", {origin_pre}"reviewer": "{n}"}}\n'
                 "]\n"
                 "```"
             )
@@ -2222,6 +2259,30 @@ class GenericCLIAdapter(Adapter):
     def _stdin_for(self, prompt: str) -> str | None:
         return None if self._prompt_mode() == "arg" else prompt
 
+    def _argv_too_long_hint(self, exc: BaseException, prompt: str) -> str:
+        """Why the spawn failed, when the prompt on argv made the command line too long (#901).
+
+        ``prompt_mode = "arg"`` puts the whole prompt in one argument. Linux caps
+        one argument at 128 KiB (measured: 131071 bytes spawned, 131072 failed
+        with ``E2BIG``), below the 200000-byte ``[jury.diff] max_bytes`` default;
+        macOS caps the whole command line at ``ARG_MAX`` (1 MiB, also ``E2BIG``);
+        Windows at 32767 characters, which ``CreateProcess`` reports as error 206
+        (Microsoft's documentation; not measured here). Said, so the operator is
+        not left with a bare "Argument list too long".
+        """
+        too_long = isinstance(exc, OSError) and (
+            exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == 206
+        )
+        if not too_long or self._prompt_mode() != "arg":
+            return ""
+        size = len(prompt.encode("utf-8"))
+        return (
+            f"; the prompt ({size} bytes) is one command-line argument "
+            f'(prompt_mode = "arg"), longer than this system allows. Use '
+            f'prompt_mode = "stdin" if the CLI reads its prompt from stdin, or lower '
+            f"[jury.diff] max_bytes / chunk_max_bytes."
+        )
+
     def available(self) -> bool:
         command = self.spec.command or ""
         if not command:
@@ -2290,7 +2351,8 @@ class GenericCLIAdapter(Adapter):
                 False,
                 "",
                 duration,
-                f"failed to spawn '{self.spec.command}': {redaction.redact(str(exc))[0]}",
+                f"failed to spawn '{self.spec.command}': {redaction.redact(str(exc))[0]}"
+                f"{self._argv_too_long_hint(exc, prompt)}",
                 error_code=ERR_SPAWN_FAILED,
             )
 
@@ -2387,7 +2449,48 @@ def register_adapter(vendor: str, adapter_cls: type[Adapter]) -> None:
         # they were joined to agree on.
         raise ValueError("register_adapter: vendor name is empty after normalisation")
     config_module.register_vendor(name)
+    # The class's own answer (#903), so a custom HTTP adapter written as a direct
+    # `Adapter` subclass — the documented example — can say it runs no process.
+    # Only an explicit `False` opts out: a class that says nothing, or says
+    # `None`, spawns, which keeps it under the audit.
+    config_module.register_adapter_transport(
+        name, spawns=getattr(adapter_cls, "SPAWNS_PROCESS", True) is not False
+    )
     _VENDOR_ADAPTERS[name] = adapter_cls
+
+
+def _registry_state() -> tuple[dict[str, type[Adapter]], set[str], dict[str, bool]]:
+    """A copy of every table :func:`register_adapter` writes (#904).
+
+    Three tables in two modules: the adapter classes here, and ``config``'s
+    registered vendor names and transports. Tests that register an adapter must
+    put all three back, and restoring them one dict at a time left the ones each
+    test forgot — a leaked name failed tests in another module, depending on the
+    order the modules ran in. The list of tables lives here, beside the function
+    that writes them, so a fourth table is added to the snapshot in the same place.
+    """
+    return (
+        dict(_VENDOR_ADAPTERS),
+        set(config_module._REGISTERED_VENDORS),
+        dict(config_module._REGISTERED_ADAPTER_SPAWNS),
+    )
+
+
+def _restore_registry_state(state: tuple[dict, set, dict]) -> None:
+    """Put back a :func:`_registry_state` snapshot, in place.
+
+    In place, not by rebinding: other modules hold the tables by reference
+    (``from ai_jury.adapters import _VENDOR_ADAPTERS``), and a rebound name would
+    leave them reading the old object.
+    """
+    adapter_classes, vendors, spawns = state
+    for table, saved in (
+        (_VENDOR_ADAPTERS, adapter_classes),
+        (config_module._REGISTERED_VENDORS, vendors),
+        (config_module._REGISTERED_ADAPTER_SPAWNS, spawns),
+    ):
+        table.clear()
+        table.update(saved)
 
 
 def make_adapter(spec: AgentSpec, mock: bool = False) -> Adapter:
@@ -2406,8 +2509,9 @@ def make_adapter(spec: AgentSpec, mock: bool = False) -> Adapter:
     *vendor* — that seat named no protocol, so inheriting the generic one is the
     documented behaviour — but it must never catch a named one: falling through
     there is the silent guess #705 exists to remove, and it made every reader
-    that loads a config without validating it (``--doctor``, ``jury run-agent``)
-    disagree with the run about the very same file.
+    that builds a seat without validating the config — a caller of
+    ``load_config`` with its default ``validate=False``, or of this function
+    directly — disagree with the run about the very same file.
     """
     # ``or None`` mirrors ``AgentSpec.__post_init__``: an adapter that
     # normalises to nothing is no adapter at all, and falls back to the vendor.
@@ -2419,11 +2523,23 @@ def make_adapter(spec: AgentSpec, mock: bool = False) -> Adapter:
         raise config_module.ConfigError(adapter_error)
     if mock:
         return MockAdapter(spec)
+    return adapter_class(spec)(spec)
+
+
+def adapter_class(spec) -> type[Adapter]:
+    """The adapter class :func:`make_adapter` builds for *spec* (pure, duck-typed).
+
+    The ADAPTER key decides first: a registered name always gets its class,
+    whatever else the seat carries — so an ``endpoint`` on a ``cli``, ``claude``,
+    ``codex`` or ``agy`` seat changes nothing about how it runs. Only a seat with
+    no registered adapter falls through to the ``endpoint``/``command`` guess.
+    """
     cls = _VENDOR_ADAPTERS.get(config_module.spec_adapter(spec))
     if cls is not None:
-        return cls(spec)
-    if spec.endpoint or (spec.api_key_env and not spec.command):
-        return GenericOpenAICompatibleAdapter(spec)
-    if spec.command:
-        return GenericCLIAdapter(spec)
-    return AgyAdapter(spec)
+        return cls
+    command = getattr(spec, "command", "") or ""
+    if getattr(spec, "endpoint", None) or (getattr(spec, "api_key_env", None) and not command):
+        return GenericOpenAICompatibleAdapter
+    if command:
+        return GenericCLIAdapter
+    return AgyAdapter

@@ -28,15 +28,16 @@ already have installed.
   review; round 2 is cross-examination where each agent sees the others' findings
   and argues; synthesis produces a single verdict with consensus, disputed, and
   notable single-reviewer findings.
-- **Native CLI, not API.** Each reviewer runs in its own vendor agent (`claude`,
-  `codex`, `agy`) with its own tooling and context handling — not a raw model API
-  call.
+- **Native CLIs first, APIs too.** A CLI seat runs the vendor's own coding agent
+  (`claude`, `codex`, or `agy` when seated by name) as a subprocess rather than a
+  raw model API call;
+  hosted-API and local-model seats join the same panel over HTTP, alongside the
+  CLIs or instead of them where none is installed.
 - **Stdlib-first.** No third-party Python dependencies — just `subprocess`,
   `tomllib`, `concurrent.futures`, and `argparse`. Easy to read, audit, and
   vendor into any repo or CI.
-- **Local-first.** It runs on your machine, spawns the CLIs you already have, and
-  only talks to the network when *you* point it at a PR. There is no service to
-  sign up for and no central server in the loop.
+- **Local-first.** It runs on your machine and spawns the CLIs you already have.
+  There is no ai-jury server and no service to sign up for; your diff goes only to the model endpoints you configure — vendor CLIs and APIs, or your own model server for local seats.
 - **Project-agnostic.** Configuration lives in a single `jury.toml`. Nothing
   about the jury assumes a particular codebase, language, or team.
 
@@ -48,8 +49,8 @@ already have installed.
   them into a review pass.
 - CI and automation authors who want a self-contained, dependency-free reviewer
   they can vendor into a pipeline.
-- Anyone who wants reviews to stay on their own machine and under their own
-  control rather than going through a hosted product.
+- Anyone who wants to choose which model vendors see their diff — or keep it on
+  their own machine with local seats — rather than going through a hosted product.
 
 ## Non-goals
 
@@ -60,7 +61,11 @@ already have installed.
 - **NOT a general-purpose multi-agent framework.** It does one thing: convene a
   review jury over a diff (review → debate → synthesis). It is not a toolkit
   for building arbitrary agent workflows, orchestration graphs, or autonomous
-  agents. The round structure is deliberately fixed and auditable.
+  agents. The round structure is deliberately fixed and auditable. The one
+  single-agent entry point, `jury run-agent`, runs one agent for one role
+  (review, gate, chair, or — with `--allow-write` — an implementer that edits a
+  worktree) so an orchestrator can call it; composing those calls into a workflow
+  stays the orchestrator's job.
 - **Downstream, project-specific policy does not belong here.** House style,
   required checks, severity gates tuned to one team, org-specific rules — these
   belong in the consuming repository's own policy files (e.g. `jury.toml`,
@@ -77,7 +82,9 @@ already have installed.
 - **Stdlib only.** No external dependencies; the code stays small enough to read
   end to end.
 - **Local-first and fail-soft.** Missing CLIs are skipped, not fatal; the run
-  continues with whoever is available (unless `--strict`).
+  continues with whoever is available (unless `--strict`). Fail-soft is not
+  silent: when the config names two or more vendors and fewer than
+  `min_vendors` (default 2) actually contribute a review, the run exits `3`.
 - **Orchestrator owns the prompts; adapters own invocation.** The round
   structure lives in one file and stays auditable; adding a vendor is a small,
   isolated adapter.
@@ -99,17 +106,24 @@ data surface:
   no tools at all; see [security.md](security.md#other-agents) for the rest.
 - **Secret redaction on by default.** The diff and any context pass through a
   redactor that masks recognized secrets before anything reaches an agent.
-- **Network only when you ask.** The tool reaches the network only to drive the
-  configured agent CLIs and, when you use `--pr` / `--post`, the GitHub API via
-  `gh`. There is no telemetry and no third-party service in the path.
+- **Network only to what you configure.** The agent CLIs you configure (each
+  talks to its own vendor), the hosted-API and local model endpoints you
+  configure (the jury calls them itself), and `gh` for `--pr` and `--issue`
+  (fetching, posting, labelling). Every `jury init` checks whether the default
+  local model server on `localhost:11434` is reachable, except `jury init
+  --list-models`, which lists its models instead; `--list-agents`, seating a local
+  reviewer, `jury --doctor` when no reviewer is available, and a run with no `jury.toml`, no `--config`, not `--mock`, and no usable agent CLI list them too. `jury init --local-endpoint
+  URL` asks that URL for those listings instead, and a URL that is not loopback
+  only with `JURY_ALLOW_REMOTE_ENDPOINT=1`. There is no telemetry and no ai-jury
+  server; your diff goes only to the model endpoints you configure — vendor CLIs and APIs, or your own model server for local seats.
 
 See the [README data-flow / privacy section](../README.md#data-flow--privacy)
 and `SECURITY.md` for the full reference.
 
 ## When to use this instead of hosted PR-review products
 
-- You want reviews to stay local and under your control, not uploaded to a
-  third-party service.
+- You want to choose which model vendors see your diff (or keep it local with
+  local seats), rather than send it through a review service's own server.
 - You value a cross-vendor adversarial panel (multiple vendors arguing) over a
   single hosted reviewer.
 - You want a dependency-free tool you can vendor into a repo or CI and audit in
@@ -121,7 +135,8 @@ and `SECURITY.md` for the full reference.
 
 - You want a managed, zero-setup hosted experience with a dashboard, retention,
   and support — use a hosted PR-review product instead.
-- You can't or won't install vendor agent CLIs locally / in CI.
+- You can't or won't install vendor agent CLIs *and* can't use a vendor API key or
+  a local model server either (hosted-API and local seats need no CLI).
 - You need a generic framework to build arbitrary multi-agent systems — this
   isn't one.
 - You need to encode one project's bespoke review policy *inside the tool* —

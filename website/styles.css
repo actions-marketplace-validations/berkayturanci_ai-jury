@@ -206,6 +206,9 @@ a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visibl
 .icon-btn:focus-visible { border-radius: 10px; }
 .brand .ver:focus-visible { border-radius: 999px; }
 .btn:focus-visible { border-radius: 11px; }
+.hi-copy:focus-visible, .code-copy:focus-visible, .copy-btn:focus-visible { border-radius: 8px; }
+.int-modal-copy-btn:focus-visible { border-radius: 6px; }
+.liveref:focus-visible { border-radius: var(--radius); }
 
 .btn {
   display: inline-flex; align-items: center; gap: .5rem;
@@ -616,6 +619,13 @@ a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visibl
   color: var(--green-2);
   border-color: var(--green);
 }
+/* Same colour as the builder's tag (#859): a bring-your-own CLI seat is not "safe". */
+.int-badge.unsandboxed {
+  background: #b91c1c;
+  color: #fff;
+  border-color: #b91c1c;
+  font-weight: 600;
+}
 
 /* Modal Dialog */
 .int-modal-backdrop {
@@ -934,6 +944,8 @@ section[id], [id="top"] { scroll-margin-top: 84px; }
 .opt .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 .opt .tag { margin-left: auto; font-size: .66rem; color: var(--green-2); border: 1px solid var(--green); border-radius: 999px; padding: .02rem .42rem; }
 .opt .tag.opt-hint { color: #fff; background: var(--amber); border-color: var(--amber); font-weight: 700; }
+/* A bring-your-own CLI seat runs with your permissions (#859): said in a colour that does not read as "safe". */
+.opt .tag.unsandboxed { color: #fff; background: #b91c1c; border-color: #b91c1c; font-weight: 600; }
 .opt .tag.accent {
   color: #fff; background: linear-gradient(180deg, var(--accent-2), var(--accent));
   border-color: transparent; white-space: nowrap; font-size: .68rem; font-weight: 600;
@@ -1060,6 +1072,8 @@ section[id], [id="top"] { scroll-margin-top: 84px; }
 .sev-low { background: #1e3a8a; color: #bfdbfe; }
 .why { display: block; color: var(--muted); font-size: .77rem; margin-top: .15rem; }
 .gh-foot { color: var(--faint); font-size: .74rem; margin-top: .65rem; border-top: 1px solid var(--border); padding-top: .55rem; font-family: var(--font-mono); }
+.gh-attrib { color: var(--faint); font-size: .72rem; margin: .5rem 0 0; }
+.gh-attrib a { color: inherit; }
 
 /* ---- Quickstart / config -------------------------------------------- */
 .split { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 1rem; align-items: start; }
@@ -1177,6 +1191,25 @@ footer { border-top: 1px solid var(--border); padding: 2.4rem 0; color: var(--fa
   .theater-points { grid-template-columns: 1fr; }
   .theater-note { margin-left: 0; }
 }
+
+/* ---- jury-progress (Claude Code mod) -------------------------------- */
+.jp { display: grid; gap: 1.4rem; }
+.jp-stages { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1.2rem; align-items: start; }
+.jp-stage {
+  margin: 0; border-radius: var(--radius); overflow: hidden;
+  border: 1px solid var(--border); background: var(--surface-2);
+  box-shadow: 0 24px 60px -34px rgba(0,0,0,.6);
+}
+.jp-wide { grid-column: 1 / -1; }
+.jp-pane { grid-column: 1 / -1; max-width: 566px; justify-self: center; }
+.jp-stage img { display: block; width: 100%; height: auto; }
+.jp-stage figcaption {
+  padding: .7rem 1rem; font-size: .84rem; color: var(--muted);
+  border-top: 1px solid var(--border-soft); background: var(--surface);
+}
+.jp-install { display: grid; gap: .6rem; }
+.jp-install .theater-run > code { overflow-wrap: anywhere; font-size: .9rem; }
+.jp-note { font-size: .88rem; margin: .2rem 0 0; }
 
 /* ---- Demo theater (animated deliberation preview) ------------------- */
 .theater-demo {

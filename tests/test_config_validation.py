@@ -24,6 +24,7 @@ from ai_jury.config import (
     KNOWN_EFFORTS,
     KNOWN_JURY_KEYS,
     KNOWN_NESTED_JURY_KEYS,
+    KNOWN_OUTPUT_KEYS,
     AgentSpec,
     ConfigError,
     JuryConfig,
@@ -31,6 +32,7 @@ from ai_jury.config import (
     _context_from_dict,
     _diff_from_dict,
     _from_dict,
+    _output_from_dict,
     bound_error,
     config_hash,
     load_config,
@@ -948,7 +950,25 @@ class NestedJuryTableUnknownKeys(unittest.TestCase):
         for table, keys in KNOWN_NESTED_JURY_KEYS.items():
             with self.subTest(table=table):
                 # Values that pass the per-key shape rules; only the NAMES matter.
-                body = {key: [] if key in ("fail_on", "exclude", "include") else 1 for key in keys}
+                # The switches are real booleans and `mode` a real mode since the
+                # docs audit of 2026-09-29 made both shapes hard errors.
+                body = {
+                    key: []
+                    if key in ("fail_on", "exclude", "include")
+                    else "diff-only"
+                    if key == "mode"
+                    else True
+                    if key
+                    in (
+                        "attribution",
+                        "ignore_unverified",
+                        "redact_secrets",
+                        "chunk",
+                        "exclude_generated",
+                    )
+                    else 1
+                    for key in keys
+                }
                 self.assertEqual(validate_config(self._with_nested(table, body)), [])
 
     def test_an_empty_nested_table_is_accepted(self):
@@ -964,6 +984,7 @@ class NestedJuryTableUnknownKeys(unittest.TestCase):
             ("ci", "critical"),
             ("context", "diff-only"),
             ("diff", 4096),
+            ("output", False),
         ):
             with self.subTest(table=table):
                 with self.assertRaises(ConfigError) as ctx:
@@ -977,6 +998,7 @@ class NestedJuryTableUnknownKeys(unittest.TestCase):
             (_ci_from_dict, KNOWN_CI_KEYS),
             (_context_from_dict, KNOWN_CONTEXT_KEYS),
             (_diff_from_dict, KNOWN_DIFF_KEYS),
+            (_output_from_dict, KNOWN_OUTPUT_KEYS),
         ):
             with self.subTest(reader=reader.__name__):
                 table = _RecordingTable()
@@ -1034,9 +1056,14 @@ class NestedTableShapeOnTheUnvalidatedPath(unittest.TestCase):
     uses.
     """
 
-    _SCALARS = (("ci", "critical"), ("context", "diff-only"), ("diff", 4096))
+    _SCALARS = (("ci", "critical"), ("context", "diff-only"), ("diff", 4096), ("output", False))
 
-    _READERS = {"ci": _ci_from_dict, "context": _context_from_dict, "diff": _diff_from_dict}
+    _READERS = {
+        "ci": _ci_from_dict,
+        "context": _context_from_dict,
+        "diff": _diff_from_dict,
+        "output": _output_from_dict,
+    }
 
     def test_each_reader_rejects_a_scalar_with_the_shared_message(self):
         for table, scalar in self._SCALARS:
@@ -1160,3 +1187,65 @@ class DocumentedExamplesAreStrictClean(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnEndpointOnACliSeatIsRefused(unittest.TestCase):
+    """A CLI adapter never reads `endpoint`; the key only switched checks off (#901 review).
+
+    `validate_config` treated any seat with an `endpoint` as HTTP, so a `cli`,
+    claude, codex or agy seat that named one skipped every `command` rule, and
+    the least-privilege audit skipped it too — while `make_adapter` spawned it.
+    """
+
+    @staticmethod
+    def _config(**agent) -> dict:
+        return {"jury": {"rounds": 1}, "agent": [{"name": "seat", **agent}]}
+
+    def test_every_cli_adapter_refuses_an_endpoint(self):
+        from ai_jury.config import CLI_ADAPTERS
+
+        self.assertEqual(set(CLI_ADAPTERS), {"anthropic", "openai", "google", "cli", "xai"})
+        for adapter in CLI_ADAPTERS:
+            with self.subTest(adapter=adapter):
+                data = self._config(
+                    vendor=adapter, command="tool", endpoint="http://localhost:9/v1"
+                )
+                with self.assertRaises(ConfigError) as ctx:
+                    validate_config(data)
+                self.assertIn("never reads one", str(ctx.exception))
+
+    def test_a_named_cli_adapter_refuses_it_too(self):
+        data = self._config(
+            vendor="openai", adapter="cli", command="cursor-agent", endpoint="http://localhost:9/v1"
+        )
+        with self.assertRaises(ConfigError) as ctx:
+            validate_config(data)
+        self.assertIn("adapter 'cli'", str(ctx.exception))
+
+    def test_the_command_is_still_checked(self):
+        data = self._config(vendor="cli", command="./evil", endpoint="http://localhost:9/v1")
+        with self.assertRaises(ConfigError) as ctx:
+            validate_config(data)
+        self.assertIn("is a relative path", str(ctx.exception))
+
+    def test_http_seats_keep_their_endpoint(self):
+        for agent in (
+            {"vendor": "local", "model": "m", "endpoint": "http://localhost:9/v1"},
+            {"vendor": "openai-compatible", "model": "m", "endpoint": "http://localhost:9/v1"},
+            {"vendor": "acme", "model": "m", "endpoint": "http://localhost:9/v1"},
+        ):
+            with self.subTest(vendor=agent["vendor"]):
+                warnings = validate_config(self._config(**agent))
+                self.assertFalse(any("never reads one" in w for w in warnings))
+
+    def test_the_list_is_the_adapters_that_spawn(self):
+        # One fact in two modules: config's list of CLI adapters is exactly the
+        # built-in registry keys whose adapter spawns a process.
+        from ai_jury.config import CLI_ADAPTERS, KNOWN_VENDORS, spawns_process
+
+        spawning = {
+            key
+            for key in KNOWN_VENDORS
+            if spawns_process(AgentSpec(name="s", vendor=key, command="x"))
+        }
+        self.assertEqual(spawning, set(CLI_ADAPTERS))

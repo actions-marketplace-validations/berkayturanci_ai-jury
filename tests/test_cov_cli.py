@@ -49,6 +49,10 @@ def run(args, stdin=None):
     return code, out.getvalue(), err.getvalue()
 
 
+# A plain fast-forward from the marker: one commit, one parent (issue #974).
+FAST_FORWARD_META = {"status": "ahead", "total_commits": 1, "parents": [1]}
+
+
 @contextlib.contextmanager
 def gh_mocked(diff=DIFF, head="abc123def456789", comments=None):
     comments = comments or []
@@ -61,6 +65,7 @@ def gh_mocked(diff=DIFF, head="abc123def456789", comments=None):
         mock.patch("ai_jury.github.pr_head_sha", return_value=head),
         mock.patch("ai_jury.github.pr_comment_bodies", return_value=comments),
         mock.patch("ai_jury.github.compare_diff", return_value=diff),
+        mock.patch("ai_jury.github.compare_meta", return_value=FAST_FORWARD_META),
     ):
         yield {"post": ppc, "inline": pic, "labels": al}
 
@@ -196,6 +201,9 @@ class InitDetectionPaths(unittest.TestCase):
         self.assertIn("generated config is invalid", err)
 
 
+_A_TERMINAL = mock.patch("ai_jury.cli._stdin_is_terminal", return_value=True)
+
+
 class InitInteractive(unittest.TestCase):
     """_init_interactive: default models_fn import (327) + local-model defaulting
     on empty input (365)."""
@@ -221,10 +229,12 @@ class InitInteractive(unittest.TestCase):
     def test_interactive_branch_in_run_init(self):
         # _run_init interactive branch (453-456): force --interactive; the
         # interactive prompting itself is exercised separately, so stub it here
-        # and assert --local-model overrides the returned kwargs.
+        # and assert --local-model overrides the returned kwargs. The prompts need
+        # a terminal (#897), so the run is told it has one.
         d = Path(tempfile.mkdtemp())
         out = d / "i.toml"
         with (
+            _A_TERMINAL,
             mock.patch(
                 "ai_jury.cli._init_available",
                 return_value={"claude": True, "codex": False, "agy": False, "qwen": False},
@@ -252,6 +262,7 @@ class InitInteractive(unittest.TestCase):
         d = Path(tempfile.mkdtemp())
         out = d / "j.toml"
         with (
+            _A_TERMINAL,
             mock.patch(
                 "ai_jury.cli._init_available",
                 return_value={"claude": True, "codex": False, "agy": False, "qwen": False},
@@ -354,13 +365,15 @@ class CacheClearArgv(unittest.TestCase):
         self.assertIn("Cleared 0 cache entries", out)
 
     def test_cache_clear_dir_flag_at_end_no_value(self):
-        # `--cache-dir` is the last token with no value: 642->644 false branch.
+        # `--cache-dir` with no value is a usage error now (docs audit
+        # 2026-09-29): it used to clear the DEFAULT cache, which is not the
+        # directory the operator was about to name. Nothing is cleared.
         with mock.patch("ai_jury.cache.Cache") as cache_cls:
             cache_cls.return_value.clear.return_value = 1
             code, out, _ = run(["cache", "clear", "--cache-dir"])
-        self.assertEqual(code, 0)
-        self.assertIn("Cleared 1 cache entry", out)
-        cache_cls.assert_called_once_with(None)
+        self.assertEqual(code, 2)
+        self.assertNotIn("Cleared", out)
+        cache_cls.assert_not_called()
 
     def test_clear_cache_flag(self):
         # The --clear-cache top-level flag path (670-674).
@@ -417,6 +430,57 @@ class IncrementalAndGuards(unittest.TestCase):
         ):
             code, _, _ = run(["--mock", "--pr", "9", "--incremental", "-q", "--seed", "1"])
         self.assertEqual(code, 0)
+
+    def _incremental_scope(self, meta, narrowed_diff):
+        """Run --incremental with a mocked compare and return (reviewed diff, stderr)."""
+        from ai_jury import incremental as inc
+
+        marker = inc.reviewed_sha_marker("deadbeefcafe1234")
+        seen = {}
+        real = cli.review_diff
+
+        def spy(config, diff, *a, **kw):
+            seen["diff"] = diff
+            return real(config, diff, *a, **kw)
+
+        with (
+            gh_mocked(head="abc123def456789", comments=[marker]),
+            mock.patch("ai_jury.github.compare_diff", return_value=narrowed_diff),
+            mock.patch("ai_jury.github.compare_meta", return_value=meta),
+            mock.patch("ai_jury.cli.review_diff", side_effect=spy),
+        ):
+            code, _, err = run(["--mock", "--pr", "9", "--incremental", "--seed", "1"])
+        self.assertEqual(code, 0)
+        return seen["diff"], err
+
+    def test_incremental_plain_push_reviews_the_range(self):
+        narrowed = DIFF.replace("# added", "# narrowed")
+        diff, err = self._incremental_scope(FAST_FORWARD_META, narrowed)
+        self.assertEqual(diff, narrowed)
+        self.assertIn("incremental: reviewing", err)
+
+    def test_incremental_base_merge_falls_back_to_full_pr_diff(self):
+        # #974: a merge commit in marker..head means the range carries the base
+        # branch's changes; the PR's own full diff is reviewed instead.
+        narrowed = DIFF.replace("# added", "# narrowed")
+        meta = {"status": "ahead", "total_commits": 2, "parents": [1, 2]}
+        diff, err = self._incremental_scope(meta, narrowed)
+        self.assertEqual(diff, DIFF)
+        self.assertIn("merged another branch", err)
+        self.assertIn("full review", err)
+
+    def test_incremental_rebased_history_falls_back_to_full_pr_diff(self):
+        narrowed = DIFF.replace("# added", "# narrowed")
+        meta = {"status": "diverged", "total_commits": 1, "parents": [1]}
+        diff, err = self._incremental_scope(meta, narrowed)
+        self.assertEqual(diff, DIFF)
+        self.assertIn("not a fast-forward", err)
+
+    def test_incremental_unreadable_range_falls_back_to_full_pr_diff(self):
+        narrowed = DIFF.replace("# added", "# narrowed")
+        diff, err = self._incremental_scope(None, narrowed)
+        self.assertEqual(diff, DIFF)
+        self.assertIn("unavailable", err)
 
     def test_label_requires_pr(self):
         # 970: --label without --pr raises SystemExit with the message as code.
@@ -759,11 +823,10 @@ class PostReviewBlockSurvivesAGhFailure(unittest.TestCase):
         self.assertIn("error: could not post phased comment 2", err)
         self.assertEqual(2, len(calls), "posting continued past the failure")
 
-    def test_a_known_head_sha_is_not_read_a_second_time(self):
-        """A regression guard on behaviour this change must not lose, **not** a new
-        behaviour: the pre-existing `marker_sha = head_sha or pr_head_sha(...)`
-        already short-circuited. Rewriting it as an explicit if/else is what this
-        test holds — an `or` is easy to turn back into an unconditional call."""
+    def test_the_start_head_is_read_once_and_rechecked_once_at_post_time(self):
+        """The head is read once at the start of the review; the post block reads it one
+        more time only to tell whether it moved (#977) and takes the marker SHA from the
+        start read, so exactly two reads happen and no third one."""
         with (
             mock.patch("ai_jury.cli.post_pr_comment"),
             mock.patch("ai_jury.github.pr_head_sha", return_value="b" * 40) as asked,
@@ -772,7 +835,9 @@ class PostReviewBlockSurvivesAGhFailure(unittest.TestCase):
             code, _, _ = self._run(["--mock", "--pr", "7", "--post", "--incremental", "-q"])
 
         self.assertEqual(0, code)
-        self.assertEqual(1, asked.call_count, "gh was asked for a head sha it already had")
+        # One read at start, one at post time that only checks whether the head moved
+        # (#977); the marker never takes its SHA from the second.
+        self.assertEqual(2, asked.call_count)
 
     def test_an_unreadable_head_sha_warns_and_still_posts(self):
         """The marker only narrows a later --incremental run; losing it is not worth
@@ -813,6 +878,113 @@ class PostReviewBlockSurvivesAGhFailure(unittest.TestCase):
         self.assertNotIn("will not carry an incremental marker", err)
         self.assertIn("c" * 40, posted[0][1], "the reviewed-sha marker is missing")
 
+    # --- #977: --post-marker and the start-SHA pin -------------------------------
+
+    def _posted(self, argv, heads):
+        """Run *argv* with `pr_head_sha` answering *heads* in order (last repeats)."""
+        posted = []
+        seq = list(heads)
+
+        def head(*_a, **_k):
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+
+        with (
+            mock.patch("ai_jury.github.pr_head_sha", side_effect=head),
+            mock.patch(
+                "ai_jury.cli.post_pr_comment", side_effect=lambda *a, **_k: posted.append(a[1])
+            ),
+        ):
+            code, _, err = self._run(argv)
+        return code, posted, err
+
+    def test_post_marker_posts_exactly_the_marker_comment(self):
+        code, posted, err = self._posted(["--mock", "--pr", "7", "--post-marker", "-q"], ["d" * 40])
+        self.assertEqual(0, code)
+        self.assertEqual(1, len(posted))
+        self.assertIn(f"<!-- arc-reviewed-sha:{'d' * 40} -->", posted[0])
+        self.assertLess(len(posted[0]), 300, "the comment carries more than the marker")
+        self.assertNotIn("head moved", err)
+
+    def test_post_marker_is_refused_for_an_issue_and_without_a_pr(self):
+        cases = (
+            (
+                ["--mock", "--issue", "7", "--post-marker"],
+                "--post-marker is not supported with --issue",
+            ),
+            (["--mock", "--diff-file", "-", "--post-marker"], "--post-marker requires --pr"),
+        )
+        for argv, text in cases:
+            with self.subTest(argv=argv):
+                code, posted, _ = self._posted(argv, ["d" * 40])
+                self.assertIn(text, str(code))
+                self.assertEqual([], posted)
+
+    def test_post_marker_skips_with_a_warning_when_the_head_is_unreadable(self):
+        code, posted, err = self._posted(["--mock", "--pr", "7", "--post-marker", "-q"], [""])
+        self.assertEqual(0, code)
+        self.assertEqual([], posted)
+        self.assertIn("--post-marker skipped", err)
+
+    def test_the_marker_names_the_start_head_when_the_head_moved(self):
+        code, posted, err = self._posted(
+            ["--mock", "--pr", "7", "--post-marker", "-q"], ["a" * 40, "b" * 40]
+        )
+        self.assertEqual(0, code)
+        self.assertIn("a" * 40, posted[0])
+        self.assertNotIn("b" * 40, posted[0])
+        self.assertIn("head moved", err)
+
+    def test_post_summary_marker_names_the_start_head_when_the_head_moved(self):
+        code, posted, err = self._posted(
+            ["--mock", "--pr", "7", "--post-summary", "-q"], ["a" * 40, "b" * 40]
+        )
+        self.assertEqual(0, code)
+        self.assertIn(f"arc-reviewed-sha:{'a' * 40}", posted[0])
+        self.assertNotIn("b" * 40, posted[0])
+        self.assertIn("head moved", err)
+
+    def test_post_marker_beside_post_summary_posts_only_the_summary(self):
+        code, posted, _ = self._posted(
+            ["--mock", "--pr", "7", "--post-summary", "--post-marker", "-q"], ["a" * 40]
+        )
+        self.assertEqual(0, code)
+        self.assertEqual(1, len(posted))
+        self.assertIn("arc-reviewed-sha:" + "a" * 40, posted[0])
+        self.assertGreater(len(posted[0]), 300, "the one comment is not the summary")
+        self.assertIn("Verdict", posted[0])
+
+    def test_a_failed_marker_post_warns_and_leaves_the_exit_alone(self):
+        with (
+            mock.patch("ai_jury.github.pr_head_sha", return_value="a" * 40),
+            mock.patch("ai_jury.cli.post_pr_comment", side_effect=self._boom),
+        ):
+            code, _, err = self._run(["--mock", "--pr", "7", "--post-marker"])
+        self.assertEqual(0, code)
+        self.assertIn("warning: could not post the review marker", err)
+        self.assertNotIn("posted review marker", err)
+
+    def test_post_marker_under_dry_run_posts_nothing(self):
+        code, posted, err = self._posted(
+            ["--mock", "--pr", "7", "--post-marker", "--dry-run"], ["a" * 40]
+        )
+        self.assertEqual(0, code)
+        self.assertEqual([], posted)
+        self.assertIn("dry-run: would post the review marker", err)
+        self.assertNotIn("posted review marker", err)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# These runs go through the real CLI path, not --mock: an operator's $JURY_EVENTS_DIR
+# (a Claude Code mod sets it) must not collect them, nor prune the real runs there.
+_EVENTS_ENV = unittest.mock.patch.dict("os.environ", {"JURY_EVENTS_DIR": "off"})
+
+
+def setUpModule():
+    _EVENTS_ENV.start()
+
+
+def tearDownModule():
+    _EVENTS_ENV.stop()

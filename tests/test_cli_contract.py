@@ -20,10 +20,12 @@ Regenerate the golden after an intentional change::
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -35,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from ai_jury import __version__  # noqa: E402
 from ai_jury.cli import build_parser, main  # noqa: E402
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
 HELP_GOLDEN = GOLDEN_DIR / "help.txt"
 
@@ -47,82 +50,50 @@ SAMPLE_DIFF = (
     "+    return int(x)\n"
 )
 
-# Every flag the CLI documents as part of its public surface. Used for a
-# version-independent structural check on the help text.
-DOCUMENTED_FLAGS = [
-    "--pr",
-    "--issue",
-    "--repo",
-    "--diff-file",
-    "--commit",
-    "--commits",
-    "--config",
-    "--policy",
-    "--context-mode",
-    "--redact",
-    "--no-redact",
-    "--rounds",
-    "--max-rounds",
-    "--early-stop",
-    "--no-early-stop",
-    "--auto",
-    "--no-auto",
-    "--total-timeout",
-    "--phase-timeout",
-    "--retries",
-    "--max-diff-bytes",
-    "--chunk",
-    "--no-chunk",
-    "--exclude",
-    "--include",
-    "--cache",
-    "--clear-cache",
-    "--cache-dir",
-    "--suggest-patches",
-    "--patches-out",
-    "--incremental",
-    "--seed",
-    "--chair",
-    "--mock",
-    "--strict",
-    "--min-vendors",
-    "--no-min-vendors",
-    "--min-reviews",
-    "--verify",
-    "--no-verify",
-    "--doctor",
-    "--json",
-    "--write",
-    "--effort",
-    "--output",
-    "--metadata-json",
-    "--format",
-    "--decision",
-    "--transcript",
-    "--no-transcript",
-    "--verbose",
-    "--live",
-    "--theater",
-    "--no-theater",
-    "--theater-style",
-    "--post-summary",
-    "--post",
-    "--post-inline",
-    "--post-progress",
-    "--post-mode",
-    "--dry-run",
-    "--label",
-    "--ci",
-    "--fail-on",
-    "--quiet",
-    "--config-validate",
-    "--strict-config",
-    "--tiered",
-    "--hints",
-    "--no-hints",
-    "--version",
-    "--help",
-]
+#: The two documents that promise to list every public flag. The README's
+#: "Stable flags" list and the "CLI flags" tables of the parameter reference are
+#: what a user reads; the test below reads the flags out of *them* and compares
+#: each with the parser. It used to compare the parser with a list kept in this
+#: file, which stayed complete while the README lacked six flags and the
+#: parameter reference three (#868).
+README = REPO_ROOT / "README.md"
+PARAMETERS = REPO_ROOT / "docs" / "parameters.md"
+
+#: A long option inside an inline code span: `--effort {low,medium,high}` names
+#: `--effort`, `-o` / `--output` names `--output`.
+_LONG_FLAG = re.compile(r"`(--[a-z][a-z0-9-]*)")
+
+
+def _section(text: str, start: str, end: str) -> str:
+    """The text between the first `start` and the first `end` after it."""
+    head = text.index(start)
+    return text[head : text.index(end, head)]
+
+
+def parser_flags() -> set[str]:
+    """Every long option the real `jury` parser accepts, `--help` included."""
+    return {
+        opt
+        for action in build_parser()._actions
+        for opt in action.option_strings
+        if opt.startswith("--")
+    }
+
+
+def readme_flags() -> set[str]:
+    """The long options the README's "Stable flags" list names."""
+    text = README.read_text(encoding="utf-8")
+    block = _section(text, "**Stable flags**", "**Stable error messages")
+    bullets = "\n".join(line for line in block.splitlines() if line.startswith(("- ", "  ")))
+    return set(_LONG_FLAG.findall(bullets))
+
+
+def parameters_flags() -> set[str]:
+    """The long options the first column of the parameter reference's flag tables names."""
+    text = PARAMETERS.read_text(encoding="utf-8")
+    block = _section(text, "\n## CLI flags\n", "\n## Subcommands\n")
+    first_cells = (line.split("|")[1] for line in block.splitlines() if line.startswith("| `"))
+    return set(_LONG_FLAG.findall("\n".join(first_cells)))
 
 
 def _render_help() -> str:
@@ -167,53 +138,44 @@ class HelpSnapshotTests(unittest.TestCase):
     def test_help_render_is_deterministic(self):
         self.assertEqual(_render_help(), _render_help())
 
-    def test_help_lists_every_documented_flag(self):
+    def test_help_lists_every_parser_flag(self):
         # Version-independent: argparse formatting varies across Python versions, but
         # every public flag must always appear somewhere in the help output.
         help_text = _render_help()
-        for flag in DOCUMENTED_FLAGS:
+        for flag in sorted(parser_flags()):
             self.assertIn(flag, help_text, f"{flag} missing from --help")
         self.assertIn("jury", help_text)
 
-    def test_documented_flags_match_parser_exactly(self):
-        # Version-INDEPENDENT guarantee that the public flag surface is locked.
-        # The exact ``--help`` snapshot below only runs on Python 3.13, so this
-        # bidirectional check is what keeps the contract honest on every
-        # supported version: it proves no documented flag silently disappeared
-        # from the parser AND that DOCUMENTED_FLAGS never drifts out of sync
-        # with the actual parser definition (a new flag added without being
-        # documented here fails the test, forcing a deliberate update).
-        parser = build_parser()
-        parser_flags = {
-            opt
-            for action in parser._actions
-            for opt in action.option_strings
-            if opt.startswith("--")
-        }
-        documented = set(DOCUMENTED_FLAGS)
-        # ``--help`` is auto-added by argparse rather than declared in
-        # build_parser; it is part of the public surface and is asserted
-        # explicitly here so the comparison can be exact (nothing excluded).
-        self.assertIn("--help", parser_flags)
-        self.assertIn("--help", documented)
+    def _assert_documents_the_parser(self, documented: set[str], where: str):
+        # Both directions: a flag the parser accepts that the page leaves out, and a
+        # flag the page names that the parser no longer defines. ``--help`` is
+        # auto-added by argparse and is part of the public surface, so nothing is
+        # excluded and the comparison can be exact.
+        actual = parser_flags()
+        self.assertIn("--help", actual)
+        self.assertEqual(
+            sorted(actual - documented), [], f"the parser accepts flags {where} does not list"
+        )
+        self.assertEqual(
+            sorted(documented - actual), [], f"{where} lists flags the parser does not define"
+        )
 
-        missing_from_docs = parser_flags - documented
-        self.assertFalse(
-            missing_from_docs,
-            f"parser exposes flags not in DOCUMENTED_FLAGS: {sorted(missing_from_docs)}",
-        )
-        stale_in_docs = documented - parser_flags
-        self.assertFalse(
-            stale_in_docs,
-            f"DOCUMENTED_FLAGS lists flags the parser no longer defines: {sorted(stale_in_docs)}",
-        )
-        self.assertEqual(documented, parser_flags)
+    def test_readme_stable_flags_match_the_parser(self):
+        # Version-INDEPENDENT guarantee that the public flag surface is locked. The
+        # exact ``--help`` snapshot below only runs on Python 3.13; this reads the
+        # README's own "Stable flags" list, which is the promise a user reads.
+        self._assert_documents_the_parser(readme_flags(), "README.md's Stable flags")
+
+    def test_parameter_reference_matches_the_parser(self):
+        # docs/parameters.md says it covers every CLI flag; its "CLI flags" tables
+        # are held to that (#868).
+        self._assert_documents_the_parser(parameters_flags(), "docs/parameters.md's CLI flags")
 
     def test_help_matches_golden(self):
         # NOTE: this exact snapshot is pinned to Python 3.13 argparse
         # formatting and self-skips elsewhere. The version-independent
         # guarantee that the public flag surface stays complete and in sync
-        # lives in ``test_documented_flags_match_parser_exactly`` above.
+        # lives in ``test_readme_stable_flags_match_the_parser`` above.
         rendered = _render_help()
         if os.environ.get("UPDATE_GOLDEN") == "1":
             GOLDEN_DIR.mkdir(exist_ok=True)
@@ -592,5 +554,196 @@ class EffortCliTests(unittest.TestCase):
         self.assertIn("--effort", err)
 
 
+# --------------------------------------------------------------------------- #
+# The rest of the reference: subcommands, `jury.toml` keys, environment,      #
+# and the JSON report's top level (docs audit 2026-09-29)                     #
+# --------------------------------------------------------------------------- #
+
+SRC = REPO_ROOT / "src" / "ai_jury"
+REPORT_FORMAT = REPO_ROOT / "docs" / "report-format.md"
+
+#: A backticked table key in a first cell: `fail_on`, `min_vendors`.
+_TABLE_KEY = re.compile(r"^\| `([a-z_]+)` \|", re.MULTILINE)
+
+#: An environment variable named as a string literal in the package source.
+_ENV_LITERAL = re.compile(r"[\"']((?:JURY|XDG)_[A-Z_]+)[\"']")
+
+
+def _subsections(block: str) -> dict[str, str]:
+    """`### heading` → its body, for every level-3 heading in *block*."""
+    parts = re.split(r"^### ", block, flags=re.MULTILINE)[1:]
+    return {part.split("\n", 1)[0]: part.split("\n", 1)[1] for part in parts}
+
+
+def _first_cells(body: str) -> str:
+    return "\n".join(line.split("|")[1] for line in body.splitlines() if line.startswith("| `"))
+
+
+class _ParserCapturedError(Exception):
+    """Raised instead of parsing, carrying the parser a subcommand built."""
+
+
+def subcommand_parser(argv: list[str]):
+    """The argparse parser `jury <argv>` builds, captured before it parses anything.
+
+    The subcommands are argv-intercepts in `cli.main` that build their parser
+    inline, so the parser is read off the first `parse_args` call instead of
+    being rebuilt here — a copy would agree with the docs and not with `jury`.
+    """
+
+    def capture(parser, *_args, **_kwargs):
+        raise _ParserCapturedError(parser)
+
+    with mock.patch.object(
+        argparse.ArgumentParser, "parse_args", autospec=True, side_effect=capture
+    ):
+        try:
+            main(argv)
+        except _ParserCapturedError as got:
+            return got.args[0]
+    raise AssertionError(f"jury {' '.join(argv)} never parsed its arguments")
+
+
+def _public_long_options(parser) -> set[str]:
+    return {
+        opt
+        for action in parser._actions
+        if action.help != argparse.SUPPRESS
+        for opt in action.option_strings
+        if opt.startswith("--") and opt != "--help"
+    }
+
+
+class SubcommandFlagTablesMatchTheirParsers(unittest.TestCase):
+    """Each `### `jury <name>`` table in the parameter reference lists that parser's flags.
+
+    The page promises "every parameter"; `jury apply` and `jury replay` had no
+    table at all and `jury comment` was one row naming two of its five flags.
+    """
+
+    SUBCOMMANDS = ("init", "run-agent", "apply", "replay", "comment")
+
+    def _documented(self) -> dict[str, set[str]]:
+        text = PARAMETERS.read_text(encoding="utf-8")
+        block = _section(text, "\n## Subcommands\n", "\n## `jury.toml` reference\n")
+        tables = {}
+        for heading, body in _subsections(block).items():
+            match = re.match(r"`jury ([a-z-]+)`", heading)
+            if match:
+                tables[match.group(1)] = set(_LONG_FLAG.findall(_first_cells(body)))
+        return tables
+
+    def test_every_subcommand_has_a_table(self):
+        self.assertEqual(sorted(set(self.SUBCOMMANDS) - set(self._documented())), [])
+
+    def test_each_table_names_exactly_its_parsers_flags(self):
+        documented = self._documented()
+        for name in self.SUBCOMMANDS:
+            with self.subTest(subcommand=name):
+                actual = _public_long_options(subcommand_parser([name]))
+                self.assertTrue(actual, name)
+                self.assertEqual(sorted(actual - documented.get(name, set())), [])
+                self.assertEqual(sorted(documented.get(name, set()) - actual), [])
+
+
+class JuryTomlTablesMatchTheSchema(unittest.TestCase):
+    """The `jury.toml` reference lists exactly the keys the validator knows.
+
+    `[jury.ci]` listed two of its four keys: `min_vendors` and `min_reviews`, the
+    two guards that fail a run, had no row. The expected sets are the ones
+    `validate_config` itself checks unknown keys against.
+    """
+
+    def _tables(self) -> dict[str, set[str]]:
+        text = PARAMETERS.read_text(encoding="utf-8")
+        block = _section(text, "\n## `jury.toml` reference\n", "\n## Enumerations\n")
+        tables = {}
+        for heading, body in _subsections(block).items():
+            name = re.match(r"`(\[\[?[a-z.]+\]\]?)`", heading).group(1)
+            tables[name] = set(_TABLE_KEY.findall(body))
+        return tables
+
+    def test_every_table_lists_exactly_the_known_keys(self):
+        from ai_jury import config
+
+        expected = {
+            "[jury]": set(config.KNOWN_JURY_KEYS) - set(config.KNOWN_NESTED_JURY_KEYS),
+            "[jury.ci]": set(config.KNOWN_CI_KEYS),
+            "[jury.context]": set(config.KNOWN_CONTEXT_KEYS),
+            "[jury.diff]": set(config.KNOWN_DIFF_KEYS),
+            "[jury.output]": set(config.KNOWN_OUTPUT_KEYS),
+            "[[agent]]": set(config.KNOWN_AGENT_KEYS),
+        }
+        tables = self._tables()
+        self.assertEqual(sorted(tables), sorted(expected))
+        for name, keys in expected.items():
+            with self.subTest(table=name):
+                self.assertEqual(sorted(keys - tables[name]), [], "keys missing from the table")
+                self.assertEqual(sorted(tables[name] - keys), [], "rows the schema has no key for")
+
+
+class EnvironmentTableListsWhatTheCodeReads(unittest.TestCase):
+    """Every environment variable the package reads has a row in the reference.
+
+    The table lacked `JURY_TRUST_PROJECT_CONFIG` — the one a non-interactive run
+    needs to get past the config-trust gate — `JURY_REQUIRE_ABSOLUTE_COMMAND` and
+    both `XDG_*` bases.
+    """
+
+    def _documented(self) -> set[str]:
+        text = PARAMETERS.read_text(encoding="utf-8")
+        block = text[text.index("\n## Environment variables\n") :]
+        return set(re.findall(r"^\| `([A-Z_]+)` \|", block, flags=re.MULTILINE))
+
+    def test_every_jury_and_xdg_variable_in_the_source_is_documented(self):
+        read = set()
+        for path in SRC.rglob("*.py"):
+            read |= set(_ENV_LITERAL.findall(path.read_text(encoding="utf-8")))
+        self.assertIn("JURY_TRUST_PROJECT_CONFIG", read)
+        self.assertEqual(sorted(read - self._documented()), [])
+
+    def test_the_api_key_env_row_names_every_adapters_default(self):
+        # `api_key_env` unset falls back to the ADAPTER's own variable; the row
+        # said `OPENAI_API_KEY` for every seat, and only for `openai-compatible`.
+        from ai_jury import adapters
+
+        defaults = {
+            cls._ENV_VAR_NAME
+            for cls in vars(adapters).values()
+            if isinstance(cls, type) and hasattr(cls, "_ENV_VAR_NAME")
+        }
+        self.assertIn("GEMINI_API_KEY", defaults)
+        text = PARAMETERS.read_text(encoding="utf-8")
+        row = re.search(r"^\| `api_key_env` \|.*$", text, flags=re.MULTILINE).group(0)
+        self.assertEqual(sorted(name for name in defaults if f"`{name}`" not in row), [])
+        self.assertEqual(sorted(defaults - self._documented()), [])
+
+
+class JsonReportTopLevelIsDocumented(unittest.TestCase):
+    """`report-format.md` lists the JSON report's top-level keys, in order."""
+
+    def test_the_documented_keys_are_the_documents(self):
+        code, out, _err = _run_cli(["--mock", "--format", "json", "-q"])
+        self.assertEqual(code, 0)
+        text = REPORT_FORMAT.read_text(encoding="utf-8")
+        self.assertIn("\n## The JSON report and SARIF\n", text)
+        start = text.index("\n## The JSON report and SARIF\n") + 1
+        block = text[start : text.index("\n## ", start)]
+        self.assertEqual(_TABLE_KEY.findall(block), list(json.loads(out)))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+# These runs go through the real CLI path, not --mock: an operator's $JURY_EVENTS_DIR
+# (a Claude Code mod sets it) must not collect them, nor prune the real runs there.
+_EVENTS_ENV = unittest.mock.patch.dict("os.environ", {"JURY_EVENTS_DIR": "off"})
+
+
+def setUpModule():
+    _EVENTS_ENV.start()
+
+
+def tearDownModule():
+    _EVENTS_ENV.stop()

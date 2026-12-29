@@ -28,7 +28,6 @@ from .adapters import EFFORT_LEVELS, effort_warnings, make_adapter
 from .ci import evaluate_ci, fail_on_error
 from .classification import classify, label_strings
 from .config import (
-    DEFAULT_MIN_VENDORS,
     ConfigError,
     bound_error,
     load_config,
@@ -44,11 +43,16 @@ from .github import (
     pr_context,
     pr_diff,
 )
-from .metadata import build_run_metadata, collapse_reason, distinct_vendors
+from .metadata import (
+    build_run_metadata,
+    claimed_vendors,
+    collapse_reason,
+    resolve_min_vendors,
+)
 from .orchestrator import review_diff, run_jury
 from .policy import PolicyError, load_policy
 from .redaction import redact
-from .report import render, render_live_step, render_transcript
+from .report import render, render_footer, render_live_step, render_transcript
 
 # Hard ceiling on raw diff ingestion. The per-run ``diff.max_bytes`` budget is
 # only applied *after* the full diff is read and split, so an unbounded
@@ -178,23 +182,6 @@ def _read_diff(args) -> tuple[str, str]:
         "error: provide one of --pr, --issue, --diff-file, --commit, --commits "
         "(or --diff-file - for stdin)"
     )
-
-
-def resolve_min_vendors(cli_value, config) -> tuple[int, bool]:
-    """The effective cross-vendor threshold, and whether a person asked for it.
-
-    PURE. ``cli_value`` is ``args.min_vendors``: ``None`` when neither
-    ``--min-vendors`` nor ``--no-min-vendors`` was passed, in which case the
-    value comes from ``[jury.ci] min_vendors`` (shipped as 2, #682).
-
-    The second element says whether the threshold was named on the command line.
-    Only an unnamed (default) threshold is scoped down to runs that actually
-    claimed cross-vendor consensus — someone who types ``--min-vendors 3`` on a
-    two-vendor panel is asking for the failure and gets it.
-    """
-    if cli_value is None:
-        return max(0, int(getattr(config.ci, "min_vendors", DEFAULT_MIN_VENDORS))), False
-    return max(0, int(cli_value)), True
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -430,6 +417,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="write machine-readable run metadata (durations, status, rounds) as JSON",
     )
     p.add_argument(
+        "--events-file",
+        metavar="PATH",
+        help="write the run's progress (panel, each phase result, the end) to PATH as "
+        "NDJSON while it happens, for an observer in another process; metadata only, "
+        "no reviewer output",
+    )
+    p.add_argument(
         "--format",
         choices=["markdown", "json", "sarif", "keel-reviews"],
         default="markdown",
@@ -503,6 +497,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="post the report as a single summary comment on --pr",
     )
     p.add_argument(
+        "--post-marker",
+        dest="post_marker",
+        action="store_true",
+        help="after a PR review, post a minimal comment carrying only the "
+        "arc-reviewed-sha marker for the head the review started on, so a later "
+        "--incremental run can narrow even when you post the verdict yourself "
+        "(--post-summary already carries the marker). PR only",
+    )
+    p.add_argument(
+        "--no-attribution",
+        dest="attribution",
+        action="store_false",
+        default=None,
+        help="leave the ai-jury footer naming the seats that reviewed off the "
+        "markdown report and posted comments (default from jury.toml "
+        "[jury.output] attribution, on)",
+    )
+    p.add_argument(
         "--post-inline",
         dest="post_inline",
         action="store_true",
@@ -517,7 +529,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--post-mode",
         choices=["single", "phased"],
-        default="single",
+        # None is "not passed" (read as 'single'), so a `--post-mode` with no
+        # summary to shape can be told apart from the default and refused.
+        default=None,
         help="with --post-summary: 'single' (one comment) or 'phased' (separate "
         "Round 1 / debate / decision comments)",
     )
@@ -832,6 +846,15 @@ def _init_available() -> dict:
     return out
 
 
+def _stdin_is_terminal() -> bool:
+    """Whether ``jury init`` can prompt: stdin exists and is a terminal.
+
+    ``sys.stdin`` is ``None`` when the process has no stdin at all (a detached
+    or daemonised launch), and ``None.isatty()`` is an ``AttributeError`` (#897).
+    """
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
 def _init_interactive(available: dict, input_fn=input, local_endpoint=None, models_fn=None) -> dict:
     """Prompt for jury settings; returns kwargs for scaffold.build_config.
 
@@ -1045,10 +1068,12 @@ def _run_init(rest: list[str]) -> int:
         KNOWN_AGENTS,
         OPT_IN_AGENTS,
         PRESETS,
+        agent_templates,
         agents_needing_remote_opt_in,
         build_config,
         implicit_choices,
         render_toml,
+        seat_local_agents,
     )
 
     sub = argparse.ArgumentParser(prog="jury init")
@@ -1085,7 +1110,30 @@ def _run_init(rest: list[str]) -> int:
     )
     ns = sub.parse_args(rest)
 
-    from .adapters import list_local_models
+    # The wizard reads every answer from a terminal. With none — CI, a pipe, an
+    # agent's shell — its first prompt died as an `EOFError` traceback (#865), so it
+    # is refused here, before the availability probes spend anything. The listing
+    # flags answer before the wizard would ever ask, so they are left to do so.
+    listing = ns.list_models or ns.list_agents
+    if ns.wizard and not listing and not _stdin_is_terminal():
+        print(
+            "error: the wizard needs a terminal; use `jury init --preset <name>`",
+            file=sys.stderr,
+        )
+        return 2
+    # `--interactive` is the same promise and died the same way (#897): an
+    # `EOFError` on its first prompt from a pipe, and with no stdin at all an
+    # `AttributeError` from the TTY test below. Refused where it would prompt —
+    # `--agents`/`--preset` answer the questions, so it never asks then.
+    if ns.interactive and not (listing or ns.agents or ns.preset) and not _stdin_is_terminal():
+        print(
+            "error: --interactive needs a terminal; use `jury init --preset <name>` "
+            "or `jury init --agents <list>`",
+            file=sys.stderr,
+        )
+        return 2
+
+    from .adapters import list_local_models, local_model_listing
     from .redaction import redact_url_userinfo
 
     endpoint = ns.local_endpoint or "http://localhost:11434/v1"
@@ -1117,6 +1165,10 @@ def _run_init(rest: list[str]) -> int:
         return 0
 
     preset = PRESETS.get(ns.preset, {})
+    templates = agent_templates()
+    # Seats `jury init` writes commented out, under a hint (#864). Only plain init
+    # fills it; the prompts and the wizard ask the operator instead.
+    commented: list[dict] = []
 
     def _detected_agents():
         # Never an opt-in-only agent (agy): "detected" is a default, not a choice.
@@ -1151,15 +1203,17 @@ def _run_init(rest: list[str]) -> int:
 
     # Guided wizard (issue #231): opt-in via --wizard. A numbered-option flow
     # where every question is skippable; only explicitly-chosen settings are
-    # written, so the file stays minimal. Runs regardless of TTY (it is explicit).
+    # written, so the file stays minimal. Explicit, so it skips the TTY test the
+    # prompts below use; a missing terminal was refused above instead (#865).
     if ns.wizard:
         kwargs = _init_wizard(available, local_endpoint=ns.local_endpoint)
         kwargs["local_endpoint"] = ns.local_endpoint
         if ns.local_model:
             kwargs["local_model"] = ns.local_model
     # Interactive only when neither --agents nor --preset was given and we're on a
-    # TTY (or --interactive). Presets/flags are non-interactive by design.
-    elif not ns.agents and not ns.preset and (ns.interactive or sys.stdin.isatty()):
+    # TTY (or --interactive, refused above without one). Presets/flags are
+    # non-interactive by design. With no stdin at all, plain init detects (#897).
+    elif not ns.agents and not ns.preset and (ns.interactive or _stdin_is_terminal()):
         kwargs = _init_interactive(available, local_endpoint=ns.local_endpoint)
         kwargs["local_endpoint"] = ns.local_endpoint
         if ns.local_model:
@@ -1180,13 +1234,40 @@ def _run_init(rest: list[str]) -> int:
                 if available.get("agy"):
                     print(f"note: {AGY_OPT_IN_NOTE}.", file=sys.stderr)
                 return 2
+        # A local seat names a model its server lists, as the prompts and the wizard
+        # already did (#864); plain init wrote the template's model and then warned
+        # about it. Asked only when a local seat is chosen and no model was named.
+        # `local_model_listing`, not `list_local_models`: only a server that answered
+        # with no model gets its seat commented out, and a failed listing (None)
+        # leaves the seat as it was — no evidence is not evidence of a fault (#849).
+        local_model = ns.local_model
+        if not local_model and any(templates.get(a, {}).get("vendor") == "local" for a in agents):
+            agents, local_model, left_out = seat_local_agents(agents, local_model_listing(endpoint))
+            if left_out and ns.chair in left_out:
+                # The operator named this chair. Writing it over a commented seat warns
+                # on every run, and picking another chair overrides them, so neither.
+                print(
+                    f"error: the chair {ns.chair} is the local seat, but the server at "
+                    f"{endpoint_disp} lists no model; pass --local-model <model> or choose "
+                    "another --chair",
+                    file=sys.stderr,
+                )
+                return 2
+            if left_out:
+                commented = build_config(left_out, local_endpoint=ns.local_endpoint)["agent"]
+                print(
+                    f"note: the local server at {endpoint_disp} lists no model, so "
+                    f"{', '.join(repr(a) for a in left_out)} is written commented out; "
+                    "pull one and uncomment it, or pass --local-model.",
+                    file=sys.stderr,
+                )
         kwargs = {
             "agents": agents,
             "rounds": rounds,
             "chair": ns.chair,
             "verify": verify,
             "early_stop": early_stop,
-            "local_model": ns.local_model,
+            "local_model": local_model,
             "local_endpoint": ns.local_endpoint,
         }
 
@@ -1211,7 +1292,7 @@ def _run_init(rest: list[str]) -> int:
         )
         return 2
 
-    out_path.write_text(render_toml(config), encoding="utf-8")
+    out_path.write_text(render_toml(config, commented_agents=commented), encoding="utf-8")
     # This config is the operator's own deliberate act, so record it as trusted: the
     # ordinary `jury init` → `jury` path then never has to ask (#831).
     configtrust.record_trust(out_path, configtrust.content_digest(out_path.read_bytes()))
@@ -1241,6 +1322,21 @@ def _run_init(rest: list[str]) -> int:
     print(f"Next: jury --config-validate --config {out_path}")
     print("Then: git diff main... | jury --diff-file -")
     return 0
+
+
+def _config_read_error(exc: OSError, config_arg) -> str:
+    """The one line a config that exists but cannot be read is reported with (#893).
+
+    Every config load site catches ``ConfigError`` and ``FileNotFoundError``, but an
+    unreadable ``./jury.toml`` raises ``PermissionError`` and ``--config <directory>``
+    raises ``IsADirectoryError`` (``PermissionError`` on Windows), and both escaped as a
+    traceback. The path comes from the exception, so an auto-discovered ``jury.toml`` is
+    named as well as an explicit one; ``strerror`` is the reason without the errno and
+    path ``str(exc)`` would repeat.
+    """
+    path = exc.filename or config_arg or "jury.toml"
+    reason = exc.strerror or str(exc)
+    return redact(f"error: cannot read config {path}: {reason}")[0]
 
 
 def _config_source(config_arg) -> str:
@@ -1308,6 +1404,9 @@ def _run_config(rest: list[str]) -> int:
         cfg = load_config(ns.config, validate=True)
     except (ConfigError, FileNotFoundError) as exc:
         print(f"error: {redact(str(exc))[0]}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(_config_read_error(exc, ns.config), file=sys.stderr)
         return 2
     print(f"source: {source}")
     print(_render_effective_config(cfg))
@@ -1422,6 +1521,12 @@ def _run_agent_parser() -> argparse.ArgumentParser:
     sub.add_argument(
         "--mock", action="store_true", help="run the offline mock adapter instead of a real agent"
     )
+    sub.add_argument(
+        "--strict",
+        action="store_true",
+        help="refuse (exit 2) a read-only role whose seat draws a least-privilege "
+        "warning, as a panel run with --strict does",
+    )
     # The detached child re-enters this same command; the flag only tells it to
     # record its result in the run's state file. Hidden: it is not a surface
     # anyone should call directly.
@@ -1460,6 +1565,8 @@ def _child_argv(ns, run_id: str, python: str) -> list[str]:
         argv += ["--cache-dir", str(Path(ns.cache_dir).resolve())]
     if ns.mock:
         argv.append("--mock")
+    if ns.strict:
+        argv.append("--strict")
     return argv
 
 
@@ -1599,10 +1706,17 @@ def _run_run_agent(rest: list[str], spawn=None, sleep=None, clock=None) -> int:
             file=sys.stderr,
         )
 
+    # Validated as the panel validates it (#903): an `endpoint` on a CLI seat, a
+    # `command` path rule, an unknown adapter — each refused here as it is by a
+    # review, `--config-validate`, `jury config` and `--doctor`, rather than
+    # reaching the spawner as a config the rest of the tool rejects.
     try:
-        config = load_config(ns.config)
+        config = load_config(ns.config, validate=True)
     except (ConfigError, FileNotFoundError) as exc:
         print(redact(f"error: {exc}")[0], file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(_config_read_error(exc, ns.config), file=sys.stderr)
         return 2
 
     # run-agent runs a config-defined command too, and a discovered config can even shadow
@@ -1629,6 +1743,25 @@ def _run_run_agent(rest: list[str], spawn=None, sleep=None, clock=None) -> int:
         if warning:
             print(f"warning: {warning}", file=sys.stderr)
 
+    # The panel's least-privilege audit, for this one seat (#903). A read-only
+    # role is spawned with the argv a panel review uses, so it is audited the
+    # same way, and `--strict` refuses it the same way. A write role is not: it
+    # asked for write access with `--allow-write`, and the audit describes the
+    # read-only argv, which is not the one that role runs. Before `--detach`, so a
+    # refused seat never starts a background run.
+    if not policy.write:
+        from .privilege import audit_agent
+
+        privilege_warnings = audit_agent(spec)
+        for w in privilege_warnings:
+            print(f"warning: least-privilege: {w}", file=sys.stderr)
+        if ns.strict and privilege_warnings:
+            print(
+                "error: least-privilege check failed (--strict): " + "; ".join(privilege_warnings),
+                file=sys.stderr,
+            )
+            return 2
+
     if ns.detach:
         return _detach_run_agent(ns, spec, policy, spawn=spawn)
 
@@ -1637,12 +1770,13 @@ def _run_run_agent(rest: list[str], spawn=None, sleep=None, clock=None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
-    # `run-agent` loads its config without validation (it drives ONE named seat,
-    # so an unrelated seat's mistake must not stop it), which is why the adapter
-    # name is checked here, where it is used, rather than only at load (#708).
+    # The adapter name is also checked where it is used (#708). Unreachable today:
+    # validation above refuses an unknown adapter (#903), and a built-in agent
+    # names none. Kept so a future path that skips validation fails with the
+    # config error, not a traceback.
     try:
         adapter = make_adapter(spec, mock=ns.mock)
-    except ConfigError as exc:
+    except ConfigError as exc:  # pragma: no cover - see above
         print(redact(f"error: {exc}")[0], file=sys.stderr)
         return 2
     print(
@@ -1973,9 +2107,7 @@ def _is_progress_milestone(msg: str) -> bool:
 #:
 #: The flags NOT here were checked against the same table and belong nowhere
 #: else: `--seed` has no bound to break (a malformed `[jury] seed` is read as
-#: "no seed" on purpose, not as an error); `--min-vendors` / `--min-reviews`
-#: are clamped to >= 0 on both surfaces by `_non_negative_int`, which is
-#: deliberately fail-safe rather than fatal; `--chunk`, `--early-stop`,
+#: "no seed" on purpose, not as an error); `--chunk`, `--early-stop`,
 #: `--verify`, `--redact`, `--auto` and `--hints` are booleans; `--effort`,
 #: `--decision`, `--context-mode` and `--format` are argparse `choices`, which
 #: already refuse a value outside the vocabulary; and `--fail-on` has shared its
@@ -1987,6 +2119,12 @@ _BOUNDED_FLAGS = (
     ("--phase-timeout", "phase_timeout", "phase_timeout"),
     ("--retries", "retries", "retries"),
     ("--max-diff-bytes", "max_diff_bytes", "diff.max_bytes"),
+    # The fail-closed guards (docs audit 2026-09-29): they used to be clamped to
+    # >= 0, so `--min-vendors -5` read as `0` — the documented opt-out — and the
+    # cross-vendor guard was off with exit 0. `--no-min-vendors` writes 0, which
+    # passes.
+    ("--min-vendors", "min_vendors", "ci.min_vendors"),
+    ("--min-reviews", "min_reviews", "ci.min_reviews"),
 )
 
 
@@ -2007,40 +2145,52 @@ def _override_bound_error(args) -> str | None:
     return None
 
 
-def _maybe_add_local_fallback(config, args, log) -> None:
+def _maybe_add_local_fallback(config, args, log):
     """Append a local agent when nothing else can run, offline (issue: zero-config).
 
     Only fires in the safe "fresh user" case: no explicit `--config`, no
     `./jury.toml`, not `--mock`, none of the configured agents are available,
     and a local OpenAI-compatible server is reachable with at least one model.
     Mutates ``config`` in place and points the chair at the local agent.
-    """
-    if args.config or args.mock or Path("jury.toml").exists():
-        return
-    from .adapters import list_local_models, make_adapter
-    from .config import AgentSpec
-    from .scaffold import pick_default_model
 
-    try:
-        if any(make_adapter(s).available() for s in config.enabled_agents):
-            return
-    except Exception:  # noqa: BLE001 - availability probing must never crash a run
-        return
-    models = list_local_models()
-    model = pick_default_model(models)
-    if not model:
-        return
-    config.agents.append(
-        AgentSpec(name="local", vendor="local", model=model, endpoint="http://localhost:11434/v1")
+    Returns the seat it added, or ``None``. The built-in seats stay in the config,
+    so the report still lists them as not found, but none of them can review: the
+    panel this run can form is the local seat alone, and the caller scopes the
+    default cross-vendor guard to that (#863). The decision is
+    :func:`scaffold.zero_config_local_seat`, which ``jury --doctor`` also asks.
+    """
+    from .adapters import list_local_models, make_adapter
+    from .scaffold import zero_config_local_seat
+
+    seat = zero_config_local_seat(
+        args.config,
+        args.mock,
+        Path("jury.toml").exists(),
+        lambda: any(make_adapter(s).available() for s in config.enabled_agents),
+        list_local_models,
     )
+    if seat is None:
+        return None
+    model = seat.model
+    config.agents.append(seat)
     config.chair = "local"
-    log(f"no agent CLIs found; using local model '{model}' (offline, $0)")
+    named = getattr(args, "min_vendors", None)
+    if named is None:
+        guard = "so the default cross-vendor guard (min_vendors) does not apply to it"
+    elif named <= 0:
+        guard = "with the cross-vendor guard off (--no-min-vendors)"
+    else:
+        guard = f"held to the --min-vendors {named} you named"
+    log(
+        f"no agent CLIs found; using local model '{model}' (offline, $0) as a single-vendor panel, {guard}"
+    )
     # An agy-only machine lands here too: say why its one CLI sat out.
     from .config import agy_opt_in_hint
 
     hint = agy_opt_in_hint((s.adapter_key for s in config.agents), shutil.which)
     if hint:
         log(f"note: {hint}")
+    return seat
 
 
 def _force_utf8_output() -> None:
@@ -2136,6 +2286,63 @@ See `jury examples` for more, or `jury --help` for every option.
 Docs: https://github.com/berkayturanci/ai-jury"""
 
 
+def _events_dir_for(args: argparse.Namespace) -> Path | None:
+    """The directory this run writes its own events file to, if any.
+
+    ``$JURY_EVENTS_DIR`` decides when it is set (``off`` included). Unset, the run
+    writes to ``<cache dir>/events`` only if a watcher left its ``.watched`` marker
+    there reading ``on``: the jury-progress mod does, because a mod cannot put a
+    variable into the environment of the commands its session runs. The cache dir is
+    ``$JURY_CACHE_DIR`` or the XDG default, as the watcher computes it, not a per-run
+    ``--cache-dir``.
+
+    A ``--mock`` run (a test, a demo) is no review anyone watches: it stays out of the
+    directory, so a test suite run where the variable is set neither shows up there
+    nor prunes the runs that do.
+    """
+    from . import events as _events
+
+    if args.mock:
+        return None
+    value = os.environ.get(_events.ENV_DIR)
+    if value is not None:
+        return _events.events_dir(value)
+    from .cache import default_cache_dir
+
+    return _events.watched_dir(default_cache_dir() / "events")
+
+
+def _seat_model(spec) -> str | None:
+    """The model id a seat will be asked for, for the events file; None when unknown."""
+    try:
+        from .ballots import requested_model
+
+        return requested_model(spec) or None
+    except Exception:  # noqa: BLE001 - a side channel: the run never fails for it
+        return None
+
+
+def _cwd_or_none() -> str | None:
+    """The working directory, or ``None`` when it was removed under the run."""
+    try:
+        return str(Path.cwd())
+    except OSError:
+        return None
+
+
+def _run_target(args: argparse.Namespace) -> str:
+    """What this run reviews, as the theater's case title and the events file name it."""
+    if args.pr:
+        return f"PR #{args.pr}"
+    if args.issue:
+        return f"issue #{args.issue}"
+    if getattr(args, "commit", None):
+        return f"commit {args.commit}"
+    if getattr(args, "commits", None):
+        return f"range {args.commits}"
+    return "local diff"
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_output()
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -2151,27 +2358,37 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Plain-language command overview / walkthrough (#265), argv-intercepts like
-    # the other subcommands so the main flag surface stays flat. Match exactly so
-    # trailing junk (`jury examples foo`) falls through to argparse and errors
-    # rather than being silently ignored.
-    if raw == ["examples"]:
-        print(_EXAMPLES)
-        return 0
-    if raw == ["guide"]:
-        print(_GUIDE)
+    # the other subcommands so the main flag surface stays flat. Each has its own
+    # small parser, so `--help` describes the subcommand the epilogue promises it
+    # does (it printed the main help), and trailing junk (`jury examples foo`)
+    # is an error rather than silently ignored.
+    if raw[:1] in (["examples"], ["guide"]):
+        argparse.ArgumentParser(
+            prog=f"jury {raw[0]}",
+            description=(
+                "Print example commands." if raw[0] == "examples" else "Print a short walkthrough."
+            ),
+        ).parse_args(raw[1:])
+        print(_EXAMPLES if raw[0] == "examples" else _GUIDE)
         return 0
     # Documented `jury cache clear` UX (issue #33): handled before argparse so
-    # the rest of the CLI keeps its flat flag surface (no subcommands).
+    # the rest of the CLI keeps its flat flag surface (no subcommands). Parsed
+    # by its own parser BEFORE anything is deleted: `jury cache clear --help`
+    # used to clear the cache, because every argument but `--cache-dir` was
+    # ignored — the one command here that destroys data took a request for help
+    # as a request to run.
     if raw[:2] == ["cache", "clear"]:
         from .cache import Cache
 
-        # An optional --cache-dir may follow.
-        cache_dir = None
-        if "--cache-dir" in raw:
-            idx = raw.index("--cache-dir")
-            if idx + 1 < len(raw):
-                cache_dir = raw[idx + 1]
-        removed = Cache(cache_dir).clear()
+        sub = argparse.ArgumentParser(
+            prog="jury cache clear",
+            description="Delete every local review-cache entry and rotate the cache key.",
+        )
+        sub.add_argument(
+            "--cache-dir", default=None, help="cache directory (default: the user cache dir)"
+        )
+        ns = sub.parse_args(raw[2:])
+        removed = Cache(ns.cache_dir).clear()
         print(f"Cleared {removed} cache entr{'y' if removed == 1 else 'ies'}.")
         return 0
 
@@ -2241,9 +2458,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.doctor:
+        # `--doctor` resolves the cross-vendor threshold from `--min-vendors` too
+        # (#863), so every bounded flag given here holds as it does on a run —
+        # `--min-reviews` included, not only the one the prediction reads.
+        message = _override_bound_error(args)
+        if message:
+            print(f"error: {message}", file=sys.stderr)
+            return 2
         # Model discovery costs a probe per agent and only the JSON export
         # renders it; the human report must not pay for a field it never prints.
-        diagnostics = doctor_module.build_diagnostics(args.config, probe_models=args.json)
+        diagnostics = doctor_module.build_diagnostics(
+            args.config, probe_models=args.json, min_vendors=args.min_vendors
+        )
         if args.json:
             # Exactly ONE JSON document on stdout, and nothing else: the export
             # is meant to be piped straight into `jq` / an orchestrator, so any
@@ -2272,6 +2498,9 @@ def main(argv: list[str] | None = None) -> int:
         except (ConfigError, FileNotFoundError) as exc:
             print(redact(f"Config invalid ({source}): {exc}")[0], file=sys.stderr)
             return 2
+        except OSError as exc:
+            print(_config_read_error(exc, args.config), file=sys.stderr)
+            return 2
         if warnings:
             print(f"Config valid with warnings ({source}):")
             for w in warnings:
@@ -2286,6 +2515,11 @@ def main(argv: list[str] | None = None) -> int:
         # A missing --config path raises FileNotFoundError; the other load sites already catch
         # both, so a bad path prints `Config invalid: …` instead of a traceback (#831).
         print(f"Config invalid: {redact(str(exc))[0]}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        # It exists but cannot be read: an unreadable ./jury.toml, or --config naming
+        # a directory. Neither is a FileNotFoundError, so both were a traceback (#893).
+        print(_config_read_error(exc, args.config), file=sys.stderr)
         return 2
     # An auto-discovered ./jury.toml that runs local commands must be trusted before those
     # commands run — the checkout may be one this operator did not write (#831).
@@ -2332,12 +2566,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.seed is not None:
         config.seed = args.seed
     if args.chair:
+        # Refused, not silently replaced (docs audit 2026-09-29): an unknown
+        # `--chair` used to exit 0 with the first usable agent chairing, so the
+        # operator's choice of synthesizer was ignored without a word. Checked
+        # against the enabled seats, before anything is fetched or spent.
+        enabled = [a.name for a in config.enabled_agents]
+        if args.chair != "rotate" and args.chair not in enabled:
+            print(
+                f"error: --chair {args.chair!r} is not an enabled agent (enabled: "
+                f"{', '.join(enabled) or 'none'}); name one of them, or 'rotate'.",
+                file=sys.stderr,
+            )
+            return 2
         config.chair = args.chair
     # Applied to the config (rather than resolved late like --min-vendors)
     # because the pre-run half of this gate lives in the orchestrator: it has to
     # be able to refuse a bench that is too small BEFORE the panel is paid for.
     if args.min_reviews is not None:
-        config.ci.min_reviews = max(0, args.min_reviews)
+        # Assigned as written: the bound above refuses a negative (docs audit
+        # 2026-09-29), where a `max(0, …)` clamp here used to turn it into "off".
+        config.ci.min_reviews = args.min_reviews
     # --effort is a whole-panel override: it wins over every [[agent]] effort so
     # one flag raises (or lowers) the depth of the entire run.
     if args.effort is not None:
@@ -2393,11 +2641,33 @@ def main(argv: list[str] | None = None) -> int:
             ("--post-progress", args.post_progress),
             ("--label", args.label),
             ("--incremental", args.incremental),
+            ("--post-marker", args.post_marker),
+            # The issue path posts one summary and never reads the mode (docs
+            # audit 2026-09-29): accepted, `phased` was silently ignored.
+            ("--post-mode", args.post_mode is not None),
         ):
             if on:
                 raise SystemExit(
                     f"error: {flag} is not supported with --issue (it is a PR/diff concept)"
                 )
+
+    # A posting flag with nowhere to post is a usage error, so it is refused here with
+    # the rest of the argument checks. It used to be refused after the review, when
+    # every seat had already run and been paid for (#866). `--post-summary` also posts
+    # to an issue; the others are PR-only and `--issue` rejected them above.
+    for flag, on, has_target in (
+        ("--post-summary", args.post_summary, args.pr or args.issue),
+        ("--post-inline", args.post_inline, args.pr),
+        ("--post-marker", args.post_marker, args.pr),
+        ("--label", args.label, args.pr),
+    ):
+        if on and not has_target:
+            raise SystemExit(f"error: {flag} requires --pr")
+    # `--post-mode` shapes the summary comment, so without one it shapes nothing
+    # (docs audit 2026-09-29): `--post-mode phased` alone exited 0 and posted
+    # nothing, which docs/parameters.md has always said it requires.
+    if args.post_mode is not None and not args.post_summary:
+        raise SystemExit("error: --post-mode requires --post-summary (or --post)")
 
     # Live progress on the PR (issue #125): a single sticky comment updated at
     # each round/chunk milestone. Opt-in and requires --pr.
@@ -2419,7 +2689,16 @@ def main(argv: list[str] | None = None) -> int:
     # local model server reachable, add a local agent so `jury` just works
     # offline out of the box (issue: easier zero-config). Never overrides an
     # explicit config or a working CLI panel.
-    _maybe_add_local_fallback(config, args, log)
+    local_fallback = _maybe_add_local_fallback(config, args, log)
+
+    # The head the review STARTS on (#977). Read once, before the diff and the seats, so
+    # the incremental marker names what was actually reviewed: a push landing mid-run
+    # must not get marked as reviewed. Read when anything will use it.
+    head_sha = ""
+    if args.pr and (args.incremental or args.post_summary or args.post_marker):
+        from .github import pr_head_sha
+
+        head_sha = pr_head_sha(args.pr, args.repo)
 
     try:
         diff, context = _read_diff(args)
@@ -2434,16 +2713,20 @@ def main(argv: list[str] | None = None) -> int:
     # otherwise fall back safely to the full diff. The reviewed head SHA is also
     # recorded on the posted summary so a later run can go incremental.
     review_scope = None
-    head_sha = ""
     if args.incremental:
         if not args.pr:
             raise SystemExit("error: --incremental requires --pr")
         from . import incremental as inc
-        from .github import compare_diff, pr_comment_bodies, pr_head_sha
+        from .github import compare_diff, compare_meta, pr_comment_bodies
 
-        head_sha = pr_head_sha(args.pr, args.repo)
         prev_sha = inc.parse_reviewed_sha(pr_comment_bodies(args.pr, args.repo))
         mode, reason = inc.decide_review(prev_sha, head_sha)
+        if mode == inc.MODE_INCREMENTAL:
+            # #974: marker...head is the PR's own delta only on a plain fast-forward.
+            # A merged base branch (or rebase) would put other PRs' changes in it.
+            full_why = inc.range_full_reason(compare_meta(prev_sha, head_sha, args.repo))
+            if full_why:
+                mode, reason = inc.MODE_FULL, f"{full_why} — full review of the PR's own diff"
         if mode == inc.MODE_INCREMENTAL:
             inc_diff = compare_diff(prev_sha, head_sha, args.repo)
             if inc_diff.strip():
@@ -2478,7 +2761,7 @@ def main(argv: list[str] | None = None) -> int:
         # The routed panel keeps at least the vendor floor the gate will apply
         # (#714); a `--min-vendors` override has to reach the plan, not only the
         # gate that runs after the panel has been paid for.
-        config.ci.min_vendors = max(0, int(args.min_vendors))
+        config.ci.min_vendors = int(args.min_vendors)
     # ``--hints`` / ``--no-hints`` override ``[jury] hints`` in BOTH directions;
     # the sentinel (None) means "not passed", so the config value stands (#715).
     hints_override = getattr(args, "hints", None)
@@ -2572,34 +2855,69 @@ def main(argv: list[str] | None = None) -> int:
                 if config.chair and config.chair != "rotate"
                 else (config.agents[0].name if config.agents else "chair")
             )
-            case = (
-                f"PR #{args.pr}"
-                if args.pr
-                else f"issue #{args.issue}"
-                if args.issue
-                else f"commit {args.commit}"
-                if getattr(args, "commit", None)
-                else f"range {args.commits}"
-                if getattr(args, "commits", None)
-                else "local diff"
-            )
             court = _theater.Courtroom(
                 [(a.name, a.vendor) for a in config.agents],
                 chair_name,
-                case=case,
+                case=_run_target(args),
                 mode=("issue" if args.issue else "code"),
                 decision=(args.decision or config.decision),
                 style=theater_style,
             )
             court.open()
 
+    # Progress events for an observer in another process (--events-file, or a file of
+    # this run's own under $JURY_EVENTS_DIR): the same on_event stream as --live,
+    # written as metadata-only NDJSON. A side channel like the theater: the outcome,
+    # report and CI gate never read it.
+    from . import events as _events
+
+    events = None
+    if args.events_file:
+        try:
+            events = _events.EventsWriter(
+                args.events_file,
+                # The path is operator text and the OSError repeats it: both are
+                # redacted, as every other path this CLI prints is.
+                on_error=lambda msg: print(f"warning: {redact(msg)[0]}", file=sys.stderr),
+            )
+        except OSError as exc:
+            # An unwritable path is a user error, reported before the panel is paid for.
+            message = f"cannot write --events-file {args.events_file}: {exc}"
+            print(f"error: {redact(message)[0]}", file=sys.stderr)
+            if court is not None:
+                court.close()
+            return 2
+    elif (events_dir := _events_dir_for(args)) is not None:
+        # Nobody asked this run for a file by name, so a directory that cannot be
+        # written warns and the run goes on without events.
+        events = _events.open_dir_writer(
+            events_dir,
+            on_error=lambda msg: print(f"warning: {redact(msg)[0]}", file=sys.stderr),
+        )
+    if events is not None:
+        events.write(
+            _events.start_record(
+                # The seats that will speak: a disabled agent is never run.
+                [(a.name, a.vendor, _seat_model(a)) for a in config.enabled_agents],
+                chair=config.chair if config.chair and config.chair != "rotate" else None,
+                target=_run_target(args),
+                mode=("issue" if args.issue else "code"),
+                decision=(args.decision or config.decision),
+                cached=outcome is not None,
+                pid=os.getpid(),
+                cwd=_cwd_or_none(),
+            )
+        )
+
     on_event = None
-    if args.live or theater_on:
+    if args.live or theater_on or events is not None:
 
         def on_event(kind, result, round_no=None):
+            if events is not None:
+                events.write(_events.step_record(kind, result, round_no))
             if court is not None:
                 court.step(kind, result, round_no)
-            else:
+            elif args.live or theater_on:
                 # plain step stream (--live, or --theater fallback off a TTY)
                 title, body = render_live_step(kind, result, round_no)
                 print(f"## {title}\n\n{body}\n", flush=True)
@@ -2651,11 +2969,17 @@ def main(argv: list[str] | None = None) -> int:
             # rendered here because the orchestrator returns atomically; we just
             # report the cancellation.
             print("\n[jury] cancelled (interrupted) — no report produced", file=sys.stderr)
+            if events is not None:
+                events.write(_events.end_record("cancelled"))
+                events.close()
             return 130
         except RuntimeError as exc:
             # Large-diff "too large / nothing to review" (issue #31) and "no
             # usable agents" are actionable user errors, not crashes.
             print(f"error: {redact(str(exc))[0]}", file=sys.stderr)
+            if events is not None:
+                events.write(_events.end_record("error"))
+                events.close()
             return 2
         if cache is not None and cache_k is not None:
             cache.store(cache_k, outcome)
@@ -2687,6 +3011,27 @@ def main(argv: list[str] | None = None) -> int:
             court.set_vote(vote)
         court.close()
 
+    if events is not None:
+        from .ballots import chair_verdict, reviewer_ballots
+
+        try:
+            ballots = _events.ballot_entries(
+                reviewer_ballots(
+                    outcome, config, vote=vote, mode=("issue" if args.issue else "code")
+                )
+            )
+        except Exception:  # noqa: BLE001 - a side channel: the run never fails for it
+            ballots = None
+        events.write(
+            _events.end_record(
+                "done",
+                findings=len(outcome.findings),
+                verdict=chair_verdict(outcome, vote),
+                ballots=ballots,
+            )
+        )
+        events.close()
+
     # Ballot vocabulary follows the review mode, exactly as the vote tally does:
     # an issue review votes on completeness (READY/UNCLEAR/NEEDS_INFO), not on a
     # diff's correctness. Resolved BEFORE the metadata, which now derives the
@@ -2694,12 +3039,36 @@ def main(argv: list[str] | None = None) -> int:
     # report renders.
     ballot_mode = "issue" if args.issue else "code"
 
-    metadata = build_run_metadata(outcome, config, decision=decision, vote=vote, mode=ballot_mode)
+    # Whether this run's panel is the zero-config fallback's one local seat (#863):
+    # recorded in the metadata and stated in the report, not only on stderr, which
+    # `--quiet` silences.
+    zero_config = local_fallback is not None
+    metadata = build_run_metadata(
+        outcome,
+        config,
+        decision=decision,
+        vote=vote,
+        mode=ballot_mode,
+        zero_config_fallback=zero_config,
+    )
+
+    # The attribution footer (issue #911): on unless `--no-attribution` or
+    # `[jury.output] attribution = false`. Appended below, once the markdown
+    # report is complete; `transcript_mode` picks the transcript's wording.
+    attribution_on = args.attribution if args.attribution is not None else config.output.attribution
+    transcript_mode = False
 
     if args.format == "json":
         from .formats import to_json
 
-        report = to_json(outcome, config, decision=decision, vote=vote, mode=ballot_mode)
+        report = to_json(
+            outcome,
+            config,
+            decision=decision,
+            vote=vote,
+            mode=ballot_mode,
+            zero_config_fallback=zero_config,
+        )
     elif args.format == "sarif":
         from .formats import to_sarif
 
@@ -2714,7 +3083,8 @@ def main(argv: list[str] | None = None) -> int:
         # chronological play-by-play; otherwise the consensus-first summary.
         # Rendering-only — the orchestration/outcome is identical either way.
         transcript_default = args.transcript if args.transcript is not None else config.transcript
-        if args.verbose or transcript_default:
+        transcript_mode = bool(args.verbose or transcript_default)
+        if transcript_mode:
             report = render_transcript(
                 outcome.reviews,
                 outcome.debate,
@@ -2727,10 +3097,12 @@ def main(argv: list[str] | None = None) -> int:
                 context_mode=outcome.context_mode,
                 redact_secrets=outcome.redact_secrets,
                 redaction_count=outcome.redaction_count,
+                excluded_files=outcome.excluded_files,
                 metadata=metadata,
                 review_scope=review_scope,
                 lead_with_summary=bool(args.verbose),
                 vote=vote,
+                footer=False,
             )
         else:
             report = render(
@@ -2745,9 +3117,11 @@ def main(argv: list[str] | None = None) -> int:
                 context_mode=outcome.context_mode,
                 redact_secrets=outcome.redact_secrets,
                 redaction_count=outcome.redaction_count,
+                excluded_files=outcome.excluded_files,
                 metadata=metadata,
                 review_scope=review_scope,
                 vote=vote,
+                footer=False,
             )
 
     if args.metadata_json:
@@ -2763,11 +3137,18 @@ def main(argv: list[str] | None = None) -> int:
     # (`[jury.ci] min_vendors`, shipped as 2) and is scoped to runs that claimed
     # cross-vendor consensus, so a single-vendor install is untouched; exit 3, so
     # it is distinguishable from a findings failure.
+    #
+    # The zero-config local fallback (#863) seats one local reviewer beside the
+    # built-in seats it found missing — it fires only when none of them can run —
+    # so the panel it forms is that seat alone and never claimed cross-vendor
+    # consensus. Counting the missing seats as configured vendors failed the
+    # documented `jury --diff-file -` offline path with exit 3 on every run. A
+    # threshold named on the command line is still enforced as asked.
     required, explicit = resolve_min_vendors(getattr(args, "min_vendors", None), config)
     collapsed = collapse_reason(
         outcome.reviews,
         required,
-        None if explicit else distinct_vendors(config.enabled_agents),
+        None if explicit else claimed_vendors(config.enabled_agents, local_fallback),
     )
     if collapsed:
         log(collapsed)
@@ -2823,7 +3204,12 @@ def main(argv: list[str] | None = None) -> int:
         fail_on = config.ci.fail_on
         if args.fail_on:
             fail_on = [s.strip().lower() for s in args.fail_on.split(",") if s.strip()]
-        gate_exit, ci_reason = evaluate_ci(outcome.groups, fail_on, config.ci.ignore_unverified)
+        gate_exit, ci_reason = evaluate_ci(
+            outcome.groups,
+            fail_on,
+            config.ci.ignore_unverified,
+            pre_existing=config.pre_existing,
+        )
         # A collapsed panel outranks the severity gate: `evaluate_ci` reports on
         # findings the panel did or did not raise, and a panel that never formed
         # is not evidence either way. Before #682 this assignment overwrote the
@@ -2851,6 +3237,14 @@ def main(argv: list[str] | None = None) -> int:
             report += "\n\n" + patches_section.rstrip()
         else:
             log("--suggest-patches needs markdown output or --patches-out; skipped")
+
+    # The attribution footer (issue #911) closes the markdown report: the tool and
+    # the seats that returned a review. The renderers were asked to leave it off so
+    # it can go here, AFTER the CI gate and patch sections appended above, and the
+    # report ends with exactly one footer. JSON/SARIF/keel-reviews are machine
+    # documents and never get it. Posting appends the hidden SHA marker after it.
+    if attribution_on and args.format == "markdown":
+        report += "\n" + render_footer(outcome.reviews, transcript=transcript_mode)
 
     # Turn the live progress comment into the final verdict (issue #125).
     if progress is not None:
@@ -2930,6 +3324,27 @@ def main(argv: list[str] | None = None) -> int:
             return False
         return True
 
+    def _reviewed_head() -> str:
+        """The head SHA the review started on, for the incremental marker (#977).
+
+        Always the SHA read at run start, never a fresh read: a push between start and
+        post would otherwise be marked reviewed without a seat ever seeing it. The head
+        is read once more here only to tell the operator it moved.
+        """
+        if not head_sha:
+            return ""
+        from .github import pr_head_sha
+
+        now = pr_head_sha(args.pr, args.repo)
+        if now and now != head_sha:
+            print(
+                f"notice: PR #{args.pr} head moved during the review ({head_sha[:7]} -> "
+                f"{now[:7]}); the marker names the reviewed {head_sha[:7]}, so the next "
+                "--incremental run picks up the new commits",
+                file=sys.stderr,
+            )
+        return head_sha
+
     if args.post_summary:
         if args.issue:
             # Plain issues use `gh issue comment`; phased/SHA-marker posting is
@@ -2942,31 +3357,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             log(f"posted verdict to issue #{args.issue}")
             return ci_exit
-        if not args.pr:
-            raise SystemExit("error: --post-summary requires --pr")
         # Record the reviewed head SHA as a hidden marker so a later
         # --incremental run can review only the new range (issue #9).
-        from .github import pr_head_sha
         from .incremental import reviewed_sha_marker
 
         # A missing marker costs a later `--incremental` run its narrowing; it is not
         # worth refusing to post the verdict over, so this one degrades rather than exits.
-        # `pr_head_sha` is best-effort: it catches its own `gh` failure and returns
-        # "". An earlier version of this guard wrapped it in `try/except RuntimeError`,
-        # which is unreachable — the warning it promised could never print, and the
-        # test only passed because it mocked `pr_head_sha` itself rather than the `gh`
-        # call underneath. The empty string is the failure signal, so that is what is
-        # checked.
-        if head_sha:
-            marker_sha = head_sha
-        else:
-            marker_sha = pr_head_sha(args.pr, args.repo)
-            if not marker_sha:
-                print(
-                    "warning: could not read the PR head sha, so this review will not "
-                    "carry an incremental marker",
-                    file=sys.stderr,
-                )
+        marker_sha = _reviewed_head()
+        if not marker_sha:
+            print(
+                "warning: could not read the PR head sha, so this review will not "
+                "carry an incremental marker",
+                file=sys.stderr,
+            )
         marker = f"\n\n{reviewed_sha_marker(marker_sha)}" if marker_sha else ""
 
         if args.post_mode == "phased":
@@ -2985,8 +3388,13 @@ def main(argv: list[str] | None = None) -> int:
                 verify=outcome.verify,
                 vote=vote,
             )
+            # The sections are markdown whatever `--format` says, so the footer
+            # follows the opt-out alone here.
+            phased_footer = f"\n\n{render_footer(outcome.reviews)}" if attribution_on else ""
             for i, (title, body) in enumerate(sections):
-                tail = marker if i == len(sections) - 1 else ""
+                # The last comment carries the footer (render_sections has none),
+                # then the SHA marker, which must stay last.
+                tail = f"{phased_footer}{marker}" if i == len(sections) - 1 else ""
                 if not _post(
                     f"post phased comment {i + 1} of {len(sections)} to PR #{args.pr}",
                     lambda t=title, b=body, x=tail: post_pr_comment(
@@ -3005,23 +3413,44 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             log(f"posted verdict to PR #{args.pr}")
 
-    if args.post_inline:
-        if not args.pr:
-            raise SystemExit("error: --post-inline requires --pr")
-        if _post(
-            f"post inline comments to PR #{args.pr}",
-            lambda: post_inline_comments(
-                args.pr, outcome.findings, repo=args.repo, dry_run=args.dry_run
+    if args.post_marker and not args.post_summary:
+        # --post-summary's comment already carries the marker; this is for callers that
+        # post their own verdict (#977). Only the marker and one human-readable line.
+        from .incremental import reviewed_sha_marker
+
+        marker_sha = _reviewed_head()
+        if not marker_sha:
+            print(
+                "warning: --post-marker skipped: could not read the PR head sha at the "
+                "start of the review",
+                file=sys.stderr,
+            )
+        elif args.dry_run:
+            log(f"dry-run: would post the review marker for {marker_sha[:7]} to PR #{args.pr}")
+        elif _post(
+            f"post the review marker to PR #{args.pr}",
+            lambda: post_pr_comment(
+                args.pr,
+                f"ai-jury reviewed {marker_sha[:7]} (incremental-review marker; the verdict "
+                f"is posted separately).\n\n{reviewed_sha_marker(marker_sha)}",
+                args.repo,
             ),
             contractual=False,
         ):
-            log(f"posted inline comments to PR #{args.pr}")
+            log(f"posted review marker for {marker_sha[:7]} to PR #{args.pr}")
+
+    if args.post_inline and _post(
+        f"post inline comments to PR #{args.pr}",
+        lambda: post_inline_comments(
+            args.pr, outcome.findings, repo=args.repo, dry_run=args.dry_run
+        ),
+        contractual=False,
+    ):
+        log(f"posted inline comments to PR #{args.pr}")
 
     # Optional GitHub labels (issue #7): OFF by default. Only applied when
     # --label is passed AND a --pr target exists; never automatic.
     if args.label:
-        if not args.pr:
-            raise SystemExit("error: --label requires --pr")
         labels = label_strings(classify(outcome))
         if _post(
             f"apply labels to PR #{args.pr}",
